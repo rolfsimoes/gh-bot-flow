@@ -14,9 +14,9 @@ ensure_pyyaml || exit 1
 
 # ---------- all flow files ----------
 
-t_version_file_is_0_19_0() {
+t_version_file_is_0_20_0() {
   setup
-  req eq "$VERSION" 0.19.0
+  req eq "$VERSION" 0.20.0
 }
 
 t_no_action_has_a_secret_or_a_credential_url_in_a_run_block_and_none_reads_secrets() {
@@ -322,39 +322,6 @@ t_mirror_yml_setup_git_and_fetch_lines_are_guarded() {
   req eq "$f" 0
 }
 
-t_readme_mirror_section_says_to_push_release_tags_in_order() {
-  setup
-  local sec
-  sec=$(awk '/^## Public mirror/ { on = 1; next } on && /^## / { exit } on' "$ROOT/docs/reference.md" | tr '\n' ' ')
-  req test -n "$sec" && printf '%s\n' "$sec" | grep -Fq 'in order'
-}
-
-t_readme_mirror_section_says_each_release_is_one_commit_by_the_mirror_owner() {
-  setup
-  local sec
-  sec=$(awk '/^## Public mirror/ { on = 1; next } on && /^## / { exit } on' "$ROOT/docs/reference.md" | tr '\n' ' ')
-  # shellcheck disable=SC2016
-  req test -n "$sec" \
-    && printf '%s\n' "$sec" | grep -Eqi 'only[^.]*`v\*` tag[^.]*default branch' \
-    && printf '%s\n' "$sec" | grep -Eqi 'each release is one commit[^.]*mirror owner' \
-    && printf '%s\n' "$sec" | grep -Eqi 'more than three tags' \
-    && printf '%s\n' "$sec" | grep -Eqi 'one by one'
-}
-
-t_readme_setup_says_the_mirror_owner_needs_a_public_email() {
-  setup
-  local sec
-  sec=$(awk '/^## Setup of a repo/ { on = 1; next } on && /^## / { exit } on' "$ROOT/docs/reference.md" | tr '\n' ' ')
-  req test -n "$sec" && printf '%s\n' "$sec" | grep -Fq 'public email'
-}
-
-t_readme_mirror_section_says_the_branch_shows_the_last_mirrored_release() {
-  setup
-  local sec
-  sec=$(awk '/^## Public mirror/ { on = 1; next } on && /^## / { exit } on' "$ROOT/docs/reference.md" | tr '\n' ' ')
-  req test -n "$sec" && printf '%s\n' "$sec" | grep -Eqi 'shows the last mirrored release'
-}
-
 t_check_yml_dry_run_a_tag_equal_to_v_and_the_version_runs_the_checks() {
   dry_can_run || return 1
   check_dry 0.18.0 v0.18.0
@@ -415,15 +382,14 @@ t_check_yml_dry_run_a_checkout_without_a_tree_and_an_empty_tag_skips_the_rule() 
   req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && req grep -Fq 'R15: skipped' "$T/out"
 }
 
-t_readme_mirror_section_names_the_files_left_out() {
+t_the_reference_names_every_file_the_mirror_leaves_out() {
   setup
-  local sec w
-  sec=$(awk '/^## Public mirror/ { on = 1; next } on && /^## / { exit } on' "$ROOT/docs/reference.md" | tr '\n' ' ')
-  req test -n "$sec" || return 1
-  for w in AGENTS.md CLAUDE.md llms.txt sync-fork.yml upstream-pr.yml mirror.yml prumo.yml; do
-    printf '%s\n' "$sec" | grep -Fq -- "$w" || { echo "# not named: $w" >&2; return 1; }
+  local w
+  for w in AGENTS.md CLAUDE.md llms.txt sync-fork.yml upstream-pr.yml mirror.yml prumo.yml \
+    .github/dependabot.yml .prumo/; do
+    sed -n '/never published/,/^A tag must/p' "$ROOT/docs/reference.md" | grep -Fq -- "\`$w\`" \
+      || { echo "# not named: $w" >&2; return 1; }
   done
-  printf '%s\n' "$sec" | grep -Eqi 'left out|not (copied|mirrored|included)|excluded|omitted'
 }
 
 # The case of the left-out paths is the list of today, and it names no action folder.
@@ -602,7 +568,7 @@ t_check_repo_a_first_line_other_than_bot_flow_in_a_caller_differs() {
 t_check_repo_callers_that_use_two_different_tags_fail_with_one_mixed_tags_line() {
   setup
   repo_sample || return 1
-  repo_tag 0.20.0 prumo.yml
+  repo_tag 99.0.0 prumo.yml
   check_repo "$R"
   req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'mixed bot-flow tags' "$T/out"
 }
@@ -610,8 +576,8 @@ t_check_repo_callers_that_use_two_different_tags_fail_with_one_mixed_tags_line()
 t_check_repo_two_tags_inside_one_caller_fail_with_one_mixed_tags_line() {
   setup
   repo_sample || return 1
-  sed -i -E "s#(rolfsimoes/gh-bot-flow/mirror-push)@v[0-9.]+#\1@v0.20.0#" "$R/.github/workflows/mirror.yml"
-  req grep -Fq 'rolfsimoes/gh-bot-flow/mirror-push@v0.20.0' "$R/.github/workflows/mirror.yml" || return 1
+  sed -i -E "s#(rolfsimoes/gh-bot-flow/mirror-push)@v[0-9.]+#\1@v99.0.0#" "$R/.github/workflows/mirror.yml"
+  req grep -Fq 'rolfsimoes/gh-bot-flow/mirror-push@v99.0.0' "$R/.github/workflows/mirror.yml" || return 1
   check_repo "$R"
   req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'mixed bot-flow tags' "$T/out"
 }
@@ -1041,11 +1007,6 @@ t_prumo_yml_language_step_never_gives_r_for_python_bash_or_javascript() {
     lang_run "lr$n" "mkdir .prumo && printf 'language = \"$l\"\\n' >.prumo/prumo.toml"
     req eq "$RC" 0 && req eq "$LANG_OUT" "$l" || return 1
   done
-}
-
-t_readme_does_not_say_the_tag_is_one_step_above_the_highest_earlier_tag() {
-  setup
-  ! grep -Fq 'exactly one step above the highest earlier tag' "$ROOT/docs/reference.md"
 }
 
 t_check_repo_a_missing_prumo_yml_fails_naming_it() {

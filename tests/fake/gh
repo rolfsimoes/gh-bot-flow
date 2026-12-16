@@ -6,11 +6,16 @@ has() { [ -e "$FAKE/$1" ]; }
 log() { printf '%s\n' "$*" >>"$FAKE/log"; }
 no() { echo "gh: $1 (HTTP $2)" >&2; exit 1; }
 all="$*"
+# mine, agent: the call has the login of the user, or the token of the agent.
+mine() { [ -z "${GH_TOKEN:-}" ] || { echo "fake gh: the agent did: $all" >&2; exit 98; }; }
+agent() { case ${GH_TOKEN:-} in agent*) ;; *) echo "fake gh: not the agent: $all" >&2; exit 98 ;; esac; }
 case $all in
-  "api user --include") printf 'HTTP/2.0 200 OK\r\nX-Oauth-Scopes: %s\r\n\r\n{}\n' "$(cat "$FAKE/scopes")" ;;
+  "api user --include")
+    f=scopes; case ${GH_TOKEN:-} in agent*) f=agent-scopes ;; esac
+    printf 'HTTP/2.0 200 OK\r\nX-Oauth-Scopes: %s\r\n\r\n{}\n' "$(cat "$FAKE/$f")" ;;
   "api user --jq .login")
     if [ -n "${GH_TOKEN:-}" ]; then
-      case $GH_TOKEN in good* | weak*) echo ana ;; other*) echo bob ;; *) no "Bad credentials" 401 ;; esac
+      case $GH_TOKEN in good* | weak*) echo ana ;; other* | agent*) echo bob ;; *) no "Bad credentials" 401 ;; esac
     else echo ana; fi ;;
   "api user --jq "*) cat "$FAKE/email" ;;
   "api -X POST repos/ana/app/git/refs "*)
@@ -32,6 +37,28 @@ case $all in
   "api repos/org/app/git/ref/heads/bot-flow-mirror --silent") has branch || no "Not Found" 404 ;;
   "api repos/org/app/git/ref/heads/main --jq .object.sha") echo abc ;;
   "api -X POST repos/org/app/git/refs -f ref=refs/heads/bot-flow-mirror -f sha=abc --silent") touch "$FAKE/branch"; log "branch" ;;
+  "secret set FORK_SYNC_TOKEN --repo org/app") mine; cat >"$FAKE/saved-project"; log "secret-project" ;;
+  "secret set UPSTREAM_PR_TOKEN --repo bob/app") agent; cat >"$FAKE/saved-fork"; log "secret-fork" ;;
+  "api repos/org/app/collaborators/bob/permission --jq .role_name") mine; cat "$FAKE/role" ;;
+  "api -X PUT repos/org/app/collaborators/bob -f permission=triage --silent") mine; touch "$FAKE/invited"; log "triage" ;;
+  "api user/repository_invitations?per_page=100 "*) agent; has invited && echo 7 || echo ;;
+  "api -X PATCH user/repository_invitations/7 --silent") agent; log "accept" ;;
+  "api -X PATCH repos/org/app -F allow_forking=true --silent") mine; has no-forking && no "Forbidden" 403 || log "allow" ;;
+  "api repos/bob/app --jq "*) agent; has fork && cat "$FAKE/fork" || no "Not Found" 404 ;;
+  "api -X POST repos/org/app/forks -F default_branch_only=true --silent") agent; echo "bob/app org/app" >"$FAKE/fork"; log "fork" ;;
+  "api repos/bob/app/git/ref/heads/main --silent") agent; has slow && no "Not Found" 404 || true ;;
+  "api -X PUT repos/bob/app/actions/permissions -F enabled=true "*) agent; log "actions" ;;
+  "api -X PATCH repos/bob/app/git/refs/heads/main -f sha=abc -F force=false --silent") agent; has diverged && no "not a fast forward" 422 || true ;;
+  "api repos/bob/app/git/matching-refs/heads/dev "*) agent; has dev && cat "$FAKE/dev" || true ;;
+  "api repos/bob/app/git/commits/"*) agent; has tree && cat "$FAKE/tree" || echo old-tree ;;
+  "api -X POST repos/bob/app/git/trees "*) agent
+    [ "$(grep -o 'content' <<<"$all" | wc -l)" = 1 ] || no "Must supply either tree.sha or tree.content" 422
+    echo new-tree ;;
+  "api -X POST repos/bob/app/git/commits "*) agent; echo new-tree >"$FAKE/tree"; grep -o 'parents\[\]=[^ ]*' <<<"$all" >>"$FAKE/log"; echo new-commit ;;
+  "api -X POST repos/bob/app/git/refs -f ref=refs/heads/dev -f sha="*) agent; a=${8#sha=}; echo "$a" >"$FAKE/dev"; log "dev=$a" ;;
+  "api -X PATCH repos/bob/app/git/refs/heads/dev -f sha="*" -F force=false --silent") agent; a=${6#sha=}; echo "$a" >"$FAKE/dev"; log "dev=$a" ;;
+  "api repos/org/app/pulls?state=open&head=bob:dev "*) agent; has pr && cat "$FAKE/pr" || echo ;;
+  "api -X POST repos/org/app/pulls "*) agent; echo https://github.com/org/app/pull/1 >"$FAKE/pr"; has race && no "already exists" 422; cat "$FAKE/pr"; log "pr" ;;
   "pr list "*) has pr && cat "$FAKE/pr" || echo ;;
   "pr create "*) echo https://github.com/org/app/pull/1 | tee "$FAKE/pr"; log "pr" ;;
   *) echo "fake gh: no answer for: $all" >&2; exit 99 ;;

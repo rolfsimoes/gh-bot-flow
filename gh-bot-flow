@@ -11,9 +11,10 @@ usage() {
 Set up bot-flow in a GitHub repository.
 
 USAGE
-  gh bot-flow mirror [OWNER/REPO] [--yes] [--new-token]
+  gh bot-flow <command> [OWNER/REPO] [--yes] [--new-token]
 
 COMMANDS
+  init     Let an agent work on a project, from its own GitHub account
   mirror   Publish the releases of a private repository in a public one
 
 Without OWNER/REPO, the command uses the repository of the current folder.
@@ -36,6 +37,27 @@ USAGE
 FLAGS
   --yes         Do not ask before the changes
   --new-token   Replace the saved token, for example when it expires
+TEXT
+}
+
+init_usage() {
+  cat <<'TEXT'
+Let an agent work on a project, from its own GitHub account.
+
+The agent works in its own fork of the project, on the branch dev. Each push there opens or updates
+a pull request for you. The agent cannot write to your project.
+
+The project must be in a GitHub organization, since in a personal repository every collaborator can
+write. Creating an organization is free: https://github.com/account/organizations/new
+
+Run it signed in as yourself. It asks for a token of the agent's account.
+
+USAGE
+  gh bot-flow init [OWNER/REPO] [flags]
+
+FLAGS
+  --yes         Do not ask before the changes
+  --new-token   Replace the saved token
 TEXT
 }
 
@@ -124,37 +146,47 @@ ask_token() {
   ok "the token is saved in $REPO, as the secret MIRROR_TOKEN"
 }
 
-mirror() {
-  local info type fork admin email visibility scopes secrets base text pr
-  local create=0 need_token=1 need_mirror=1 need_check=1
+# read_project COMMAND WHY [ARG...]: reads the arguments, then the project. Sets REPO, ME, DEFAULT,
+# PRIVATE, FORKING, YES and NEW_TOKEN. WHY tells why the project must be in an organization.
+read_project() {
+  local command=$1 why=$2 info type fork admin
+  shift 2
   REPO='' YES=0 NEW_TOKEN=0
   while [ $# -gt 0 ]; do
     case $1 in
       --yes) YES=1 ;;
       --new-token) NEW_TOKEN=1 ;;
-      -h | --help) mirror_usage; exit 0 ;;
-      -*) die "unknown flag $1." "See: gh bot-flow mirror --help" ;;
+      -h | --help) "${command}_usage"; exit 0 ;;
+      -*) die "unknown flag $1." "See: gh bot-flow $command --help" ;;
       *) [ -z "$REPO" ] || die "only one repository at a time."; REPO=$1 ;;
     esac
     shift
   done
   if [ -z "$REPO" ]; then
     REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) ||
-      die "this folder is not a GitHub repository." "Give its name: gh bot-flow mirror OWNER/REPO"
+      die "this folder is not a GitHub repository." "Give its name: gh bot-flow $command OWNER/REPO"
   fi
 
-  # Look at everything first; change only after the yes.
   ME=$(gh api user --jq .login) || die "sign in first: gh auth login"
   info=$(gh api "repos/$REPO" \
-    --jq '[.full_name, .owner.type, .fork, .permissions.admin, .default_branch] | join(" ")' 2>/dev/null) ||
+    --jq '[.full_name, .owner.type, .fork, .permissions.admin, .default_branch,
+      .private, .allow_forking] | map(tostring) | join(" ")' 2>/dev/null) ||
     die "cannot read $REPO as $ME."
-  read -r REPO type fork admin DEFAULT <<<"$info"
+  read -r REPO type fork admin DEFAULT PRIVATE FORKING <<<"$info"
   [ "$type" = Organization ] || die "$REPO is not in an organization." \
-    "The public copy has the same name in your account, so the private one must be elsewhere." \
+    "$why" \
     "An organization is free: https://github.com/account/organizations/new"
   [ "$fork" = false ] || die "$REPO is a fork. Use the original repository."
   [ "$admin" = true ] || die "$ME is not an administrator of $REPO." \
     "If you have another account in gh, change to it: gh auth switch"
+}
+
+mirror() {
+  local email visibility scopes secrets base text pr
+  local create=0 need_token=1 need_mirror=1 need_check=1
+  # Look at everything first; change only after the yes.
+  read_project mirror \
+    "The public repository has the same name in your account, so the private one must be elsewhere." "$@"
   email=$(gh api user --jq '.email // ""')
   [ -n "$email" ] || die "your profile has no public email, and each release is signed with it." \
     "Choose one at https://github.com/settings/profile"
@@ -250,7 +282,212 @@ finish() {
   say "  https://github.com/$PUBLIC/releases"
 }
 
+# as_agent ARGS: gh with the token of the agent. Only the environment of this call has it.
+as_agent() { GH_TOKEN=$TOKEN gh "$@"; }
+
+# check_agent_token: the token is classic, has the two scopes and is not of this account.
+check_agent_token() {
+  local head scopes
+  AGENT=$(as_agent api user --jq .login 2>/dev/null) || die "GitHub refused the token."
+  [ "$AGENT" != "$ME" ] || die "the token is of $ME, your own account." \
+    "Open the link signed in as the agent, for example in a private window."
+  head=$(as_agent api user --include 2>/dev/null) || die "could not check the token."
+  scopes=$(tr -d '\r' <<<"$head" | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes: //p')
+  case ", $scopes," in *", repo,"*) ;; *) scopes='' ;; esac
+  case ", $scopes," in *", workflow,"*) ;; *) scopes='' ;; esac
+  [ -n "$scopes" ] || die "the token needs the scopes repo and workflow." \
+    "It must be a classic token. Create it again with the link above."
+}
+
+# read_fork: looks for the fork of the agent. Sets FORK and HAVE_FORK.
+read_fork() {
+  local out
+  FORK=$AGENT/${REPO#*/} HAVE_FORK=0
+  if out=$(as_agent api "repos/$FORK" --jq '.full_name + " " + (.parent.full_name // "-")' 2>&1); then
+    [ "$out" = "$FORK $REPO" ] || die "$FORK exists and is not a fork of $REPO." \
+      "Rename or delete it, then run this again."
+    HAVE_FORK=1
+  else
+    case $out in *"HTTP 404"*) ;; *) die "could not read $FORK." "$out" ;; esac
+  fi
+}
+
+# give_triage: the role lets the agent ask for a review, and not write. An account outside the
+# organization gets an invitation, accepted here with its own token.
+give_triage() {
+  local id
+  gh api -X PUT "repos/$REPO/collaborators/$AGENT" -f permission=triage --silent ||
+    die "could not give $AGENT the Triage role." "Do it at https://github.com/$REPO/settings/access"
+  id=$(as_agent api "user/repository_invitations?per_page=100" \
+    --jq "[.[] | select(.repository.full_name == \"$REPO\")][0].id // \"\"") ||
+    die "could not read the invitations of $AGENT."
+  [ -z "$id" ] || as_agent api -X PATCH "user/repository_invitations/$id" --silent ||
+    die "could not accept the invitation as $AGENT." \
+      "Accept it, signed in as $AGENT: https://github.com/$REPO/invitations"
+  ok "$AGENT has the Triage role"
+}
+
+# make_fork: GitHub makes the fork in the background, so this waits for its default branch.
+make_fork() {
+  local try
+  as_agent api -X POST "repos/$REPO/forks" -F default_branch_only=true --silent ||
+    die "could not create $FORK."
+  for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if as_agent api "repos/$FORK/git/ref/heads/$DEFAULT" --silent 2>/dev/null; then
+      ok "$FORK is created"
+      return 0
+    fi
+    [ "$try" = 20 ] || sleep "${BOT_FLOW_WAIT:-3}"
+  done
+  die "GitHub is still making $FORK." "Run this again in a few minutes."
+}
+
+# fork_dev: prints the commit of the branch dev of the fork, or nothing.
+fork_dev() {
+  as_agent api "repos/$FORK/git/matching-refs/heads/dev" \
+    --jq '.[] | select(.ref == "refs/heads/dev") | .object.sha'
+}
+
+# add_files: puts the two workflow files on dev, in one commit on top of what is there. Nothing is
+# forced. Without dev, it starts from the project.
+add_files() {
+  local dir=$HERE/templates/workflows base dev parent old tree commit file
+  base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) || die "$REPO has no commits yet."
+  as_agent api -X PATCH "repos/$FORK/git/refs/heads/$DEFAULT" -f "sha=$base" -F force=false --silent ||
+    die "$DEFAULT of $FORK cannot follow $REPO: it has commits of its own."
+  dev=$(fork_dev) || die "could not read the branch dev of $FORK."
+  parent=${dev:-$base}
+  if [ "$NEED_FILES" = 1 ]; then
+    old=$(as_agent api "repos/$FORK/git/commits/$parent" --jq .tree.sha) || die "could not read $FORK."
+    tree=$old
+    # One file in each call: gh sends every -f before the -F, so two files would be mixed.
+    for file in sync-fork.yml upstream-pr.yml; do
+      tree=$(as_agent api -X POST "repos/$FORK/git/trees" -f "base_tree=$tree" \
+        -f "tree[][path]=.github/workflows/$file" -f 'tree[][mode]=100644' -f 'tree[][type]=blob' \
+        -F "tree[][content]=@$dir/$file" --jq .sha) || die "could not add the workflow files to $FORK."
+    done
+    if [ "$tree" != "$old" ]; then
+      commit=$(as_agent api -X POST "repos/$FORK/git/commits" -f "message=Add the bot-flow workflows" \
+        -f "tree=$tree" -f "parents[]=$parent" --jq .sha) || die "could not write to $FORK."
+      parent=$commit
+    fi
+  fi
+  if [ -z "$dev" ]; then
+    as_agent api -X POST "repos/$FORK/git/refs" -f ref=refs/heads/dev -f "sha=$parent" --silent ||
+      die "could not create the branch dev in $FORK."
+  elif [ "$dev" != "$parent" ]; then
+    as_agent api -X PATCH "repos/$FORK/git/refs/heads/dev" -f "sha=$parent" -F force=false --silent ||
+      die "could not update the branch dev of $FORK."
+  fi
+  ok "the branch dev of $FORK is ready"
+}
+
+# open_pr: prints the pull request of dev. The new workflow may open it first.
+open_pr() {
+  local find="repos/$REPO/pulls?state=open&head=$AGENT:dev" url
+  url=$(as_agent api "$find" --jq '.[0].html_url // ""') || return 1
+  if [ -z "$url" ]; then
+    url=$(as_agent api -X POST "repos/$REPO/pulls" -f "title=Let $AGENT work on this project" \
+      -f "head=$AGENT:dev" -f "base=$DEFAULT" \
+      -f "body=After this, each push of $AGENT to its branch dev opens a pull request here." \
+      --jq .html_url 2>/dev/null) ||
+      url=$(as_agent api "$find" --jq '.[0].html_url // ""') || return 1
+  fi
+  [ -n "$url" ] && say "$url"
+}
+
+init() {
+  local role pr secrets triage=0 allow=0
+  NEED_FILES=1
+  read_project init "In a personal repository, every collaborator can write. In an organization, not." "$@"
+  [ "$DEFAULT" != dev ] || die "the main branch of $REPO is dev, and the agent needs that name." \
+    "Rename it at https://github.com/$REPO/branches"
+  secrets=$(gh secret list --repo "$REPO" --json name --jq '.[].name') ||
+    die "could not read the secrets of $REPO."
+  if has_file .github/workflows/sync-fork.yml && has_file .github/workflows/upstream-pr.yml; then
+    NEED_FILES=0
+  fi
+  if [ "$NEED_FILES" = 0 ] && [ "$NEW_TOKEN" = 0 ] && grep -qx FORK_SYNC_TOKEN <<<"$secrets"; then
+    ok "an agent already works on $REPO"
+    say "      To replace its token: gh bot-flow init $REPO --new-token"
+    return 0
+  fi
+
+  say "The agent needs its own GitHub account. If it has none yet, create it:"
+  say "  https://github.com/signup"
+  say
+  say "Then create a token of that account. Only you can do it, on the GitHub site. The token writes to"
+  say "the agent's fork and opens pull requests. It cannot write to $REPO."
+  say
+  say "  1. Open this link, signed in as the agent. The permissions are filled in."
+  say "     https://github.com/settings/tokens/new?scopes=repo,workflow&description=bot-flow"
+  say "  2. Choose when it expires, and click 'Generate token'."
+  say "  3. Copy it and paste it here."
+  say
+  read_token
+  check_agent_token
+  read_fork
+  role=$(gh api "repos/$REPO/collaborators/$AGENT/permission" --jq .role_name 2>/dev/null) || role=none
+  case $role in none | read | '') triage=1 ;; esac
+  if [ "$HAVE_FORK" = 0 ] && [ "$PRIVATE" = true ] && [ "$FORKING" != true ]; then allow=1; fi
+
+  say
+  say "$AGENT  ->  $FORK  ->  $REPO"
+  say
+  case $role in
+    none | read | '') say "  - give $AGENT the Triage role in $REPO: it can read, and not write" ;;
+    triage) ok "$AGENT has the Triage role" ;;
+    *)
+      say "      NOTE: $AGENT can write to $REPO (role: $role). Choose Triage at"
+      say "      https://github.com/$REPO/settings/access"
+      ;;
+  esac
+  [ "$allow" = 0 ] || say "  - allow forks of $REPO, only for those who can read it"
+  if [ "$HAVE_FORK" = 1 ]; then ok "$FORK exists"; else say "  - create the fork $FORK"; fi
+  say "  - save the token in $FORK and in $REPO"
+  [ "$NEED_FILES" = 0 ] || say "  - open a pull request in $REPO with the workflow files"
+  say
+  confirm "Go on?"
+
+  [ "$triage" = 0 ] || give_triage
+  if [ "$allow" = 1 ]; then
+    gh api -X PATCH "repos/$REPO" -F allow_forking=true --silent ||
+      die "could not allow forks of $REPO." "The organization may not allow them. Look for 'forking' at" \
+        "https://github.com/organizations/${REPO%%/*}/settings/member_privileges"
+    ok "forks of $REPO are allowed"
+  fi
+  [ "$HAVE_FORK" = 1 ] || make_fork
+  as_agent api -X PUT "repos/$FORK/actions/permissions" -F enabled=true -f allowed_actions=all --silent ||
+    die "could not enable the workflows of $FORK."
+  printf '%s' "$TOKEN" | as_agent secret set UPSTREAM_PR_TOKEN --repo "$FORK" >/dev/null ||
+    die "could not save the token in $FORK."
+  printf '%s' "$TOKEN" | gh secret set FORK_SYNC_TOKEN --repo "$REPO" >/dev/null ||
+    die "could not save the token in $REPO."
+  ok "the token is saved in both places"
+  add_files
+  if [ "$NEED_FILES" = 1 ]; then
+    pr=$(open_pr) || die "could not open the pull request in $REPO." "Run this again."
+    ok "the pull request is open"
+    say
+    say "Accept it, and the agent can start:"
+    say "  $pr"
+  fi
+  TOKEN=
+  say
+  say "The agent works in its fork, on the branch dev:"
+  say "  git clone --branch dev https://github.com/$FORK.git"
+  say
+  say "If a push does not open a pull request, sign in as $AGENT and enable the workflows:"
+  say "  https://github.com/$FORK/actions"
+  if [ "$PRIVATE" = true ]; then
+    say
+    say "To run your checks on its pull requests, choose 'Run workflows from fork pull requests':"
+    say "  https://github.com/$REPO/settings/actions"
+  fi
+}
+
 case ${1:-} in
+  init) shift; init "$@" ;;
   mirror) shift; mirror "$@" ;;
   '' | -h | --help | help) usage ;;
   *) die "unknown command $1." "See: gh bot-flow --help" ;;
