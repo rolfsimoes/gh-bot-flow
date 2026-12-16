@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# A stand-in for gh: answers from files in $FAKE and writes each change to $FAKE/log.
+# shellcheck disable=SC2015 # each A && B || C here ends the command in both cases
+set -euo pipefail
+has() { [ -e "$FAKE/$1" ]; }
+log() { printf '%s\n' "$*" >>"$FAKE/log"; }
+no() { echo "gh: $1 (HTTP $2)" >&2; exit 1; }
+all="$*"
+case $all in
+  "api user --include") printf 'HTTP/2.0 200 OK\r\nX-Oauth-Scopes: %s\r\n\r\n{}\n' "$(cat "$FAKE/scopes")" ;;
+  "api user --jq .login")
+    if [ -n "${GH_TOKEN:-}" ]; then
+      case $GH_TOKEN in good* | weak*) echo ana ;; other*) echo bob ;; *) no "Bad credentials" 401 ;; esac
+    else echo ana; fi ;;
+  "api user --jq "*) cat "$FAKE/email" ;;
+  "api -X POST repos/ana/app/git/refs "*)
+    case $GH_TOKEN in weak*) no "Resource not accessible" 403 ;; *) no "$(cat "$FAKE/refs")" "$(cat "$FAKE/refs")" ;; esac ;;
+  "api repos/org/app --jq "*) cat "$FAKE/info" ;;
+  "api repos/ana/app --jq "*) has public && cat "$FAKE/public" || no "Not Found" 404 ;;
+  "api repos/ana/app/commits?per_page=1 "*) has files || no "Git Repository is empty." 409 ;;
+  "api repos/org/app/contents/"*)
+    f=${2#repos/org/app/contents/.github/workflows/}; f=${f%%\?*}; ref=${2##*=}
+    has "$ref-$f" || no "Not Found" 404
+    case $all in *vnd.github.raw*) cat "$FAKE/$ref-$f" ;; *) echo sha-of-file ;; esac ;;
+  "api -X PUT repos/org/app/contents/"*)
+    f=${4##*/}; for a in "$@"; do case $a in content=*) printf %s "${a#content=}" | base64 -d >"$FAKE/bot-flow-mirror-$f" ;; esac; done
+    log "put $f $(grep -o 'sha=[^ ]*' <<<"$all" || true)" ;;
+  "secret list "*) cat "$FAKE/secrets" ;;
+  "secret set MIRROR_TOKEN --repo org/app") cat >"$FAKE/saved"; echo MIRROR_TOKEN >>"$FAKE/secrets"; log "secret" ;;
+  "repo view "*) echo org/app ;;
+  "repo create ana/app --public") echo public >"$FAKE/public"; log "create" ;;
+  "api repos/org/app/git/ref/heads/bot-flow-mirror --silent") has branch || no "Not Found" 404 ;;
+  "api repos/org/app/git/ref/heads/main --jq .object.sha") echo abc ;;
+  "api -X POST repos/org/app/git/refs -f ref=refs/heads/bot-flow-mirror -f sha=abc --silent") touch "$FAKE/branch"; log "branch" ;;
+  "pr list "*) has pr && cat "$FAKE/pr" || echo ;;
+  "pr create "*) echo https://github.com/org/app/pull/1 | tee "$FAKE/pr"; log "pr" ;;
+  *) echo "fake gh: no answer for: $all" >&2; exit 99 ;;
+esac

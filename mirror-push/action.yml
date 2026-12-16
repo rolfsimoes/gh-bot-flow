@@ -1,0 +1,169 @@
+name: Mirror push
+description: Pushes one release commit to the public mirror and makes a draft release.
+
+# Runs after the checks passed. Builds the tree again from the list of dropped
+# paths made by mirror-tree and stops unless it equals the checked tree. Then
+# it makes one release commit by the mirror owner on the mirror branch, with
+# the tag of the release, in one atomic push. Pushes are never forced. When the
+# mirror branch moves meanwhile, the commit is made again on the new tip, up to
+# three tries. A mirror tag with other files fails the action. After the push
+# it creates a draft release of the tag in the mirror, when it has none. Its
+# notes are the titles of the first-parent commits since the previous tag,
+# without the (#N) and (+N more) marks; the first release has the notes
+# "First release.".
+
+inputs:
+  mirror-token:
+    description: Token of the mirror owner, with Contents and Workflows read and write on the mirror.
+    required: true
+  ref-name:
+    description: The release tag.
+    required: true
+  sha:
+    description: The commit of the tag.
+    required: true
+  default-branch:
+    description: The default branch of the repository.
+    required: true
+  repo-name:
+    description: The name of the repository; the mirror has the same name.
+    required: true
+  checked-tree:
+    description: The git tree that the checks ran on, from mirror-tree.
+    required: true
+  previous:
+    description: The previous release tag, from mirror-tree. Empty for the first release.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Check out
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Download the list of dropped paths
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: mirror-meta
+        path: ${{ runner.temp }}/mirror-in
+
+    - name: Push to the mirror
+      shell: bash
+      env:
+        MIRROR_TOKEN: ${{ inputs.mirror-token }}
+        REF_NAME: ${{ inputs.ref-name }}
+        SHA: ${{ inputs.sha }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        REPO_NAME: ${{ inputs.repo-name }}
+        CHECKED_TREE: ${{ inputs.checked-tree }}
+        PREVIOUS: ${{ inputs.previous }}
+      run: |
+        set -euo pipefail
+        # The same tree as the tree job, from its list of dropped paths.
+        idx=$(mktemp -u)
+        trap 'rm -f "$idx"' EXIT
+        GIT_INDEX_FILE=$idx git read-tree "$SHA"
+        GIT_INDEX_FILE=$idx git update-index -z --force-remove --stdin <"$RUNNER_TEMP/mirror-in/dropped"
+        tree=$(GIT_INDEX_FILE=$idx git write-tree)
+        if [ "$tree" != "$CHECKED_TREE" ]; then
+          echo "::error::The tree of $REF_NAME is $tree, not the checked tree $CHECKED_TREE; not mirrored."
+          exit 1
+        fi
+
+        if ! profile=$(GH_TOKEN=$MIRROR_TOKEN gh api user --jq '[.login, (.name // ""), (.email // "")] | @tsv'); then
+          echo "::error::MIRROR_TOKEN was refused or has expired."
+          exit 1
+        fi
+        # Split on tabs one by one: read would merge two tabs around an empty name.
+        owner=${profile%%$'\t'*}
+        rest=${profile#*$'\t'}
+        name=${rest%%$'\t'*}
+        email=${rest#*$'\t'}
+        if [ -z "$email" ]; then
+          echo "::error::The profile of $owner has no public email; the release commit needs one."
+          exit 1
+        fi
+        [ -n "$name" ] || name=$owner
+        url="https://github.com/$owner/$REPO_NAME.git"
+        # git asks gh for the credential; gh reads the token from GH_TOKEN.
+        if ! GH_TOKEN=$MIRROR_TOKEN gh auth setup-git; then
+          echo "::error::Could not set up the git credential of MIRROR_TOKEN."
+          exit 1
+        fi
+
+        # The branch of the mirror is its HEAD; an empty mirror takes ours.
+        if ! head=$(GH_TOKEN=$MIRROR_TOKEN git ls-remote --symref "$url" HEAD); then
+          echo "::error::Cannot read $owner/$REPO_NAME. Check that it exists and that MIRROR_TOKEN has access to it."
+          exit 1
+        fi
+        head_ref=refs/heads/$DEFAULT_BRANCH
+        if awk '$2 == "HEAD" && $1 != "ref:" { f = 1 } END { exit !f }' <<<"$head"; then
+          sym=$(awk '$1 == "ref:" && $3 == "HEAD" { print $2 }' <<<"$head")
+          [ -z "$sym" ] || head_ref=$sym
+        fi
+        branch=${head_ref#refs/heads/}
+
+        # has_ref LIST REF: the ls-remote LIST has exactly REF.
+        has_ref() { awk -v r="$2" '$2 == r { f = 1 } END { exit !f }' <<<"$1"; }
+
+        export GIT_AUTHOR_NAME=$name GIT_AUTHOR_EMAIL=$email
+        export GIT_COMMITTER_NAME=$name GIT_COMMITTER_EMAIL=$email
+        tag_ref=refs/tags/$REF_NAME
+
+        # release: a draft release in the mirror, when there is none yet. Its notes are the
+        # titles of the commits since the previous tag, without the (#N) and (+N more) marks.
+        release() {
+          local notes=$RUNNER_TEMP/release-notes.md
+          if [ -z "$PREVIOUS" ]; then
+            echo "First release." >"$notes"
+          else
+            git log --first-parent --format=%s "refs/tags/$PREVIOUS..$SHA" |
+              sed -E 's/ \(#[0-9]+\)$//; s/ \(\+[0-9]+ more\)$//; s/^/- /' >"$notes"
+          fi
+          if GH_TOKEN=$MIRROR_TOKEN gh release view "$REF_NAME" --repo "$owner/$REPO_NAME" >/dev/null 2>&1; then
+            echo "Release $REF_NAME of $owner/$REPO_NAME exists."
+            return 0
+          fi
+          if ! GH_TOKEN=$MIRROR_TOKEN gh release create "$REF_NAME" --repo "$owner/$REPO_NAME" --draft --title "$REF_NAME" --notes-file "$notes"; then
+            echo "::error::Could not create the draft release $REF_NAME in $owner/$REPO_NAME."
+            exit 1
+          fi
+          echo "Created the draft release $REF_NAME in $owner/$REPO_NAME."
+        }
+
+        for try in 1 2 3; do
+          if ! remote=$(GH_TOKEN=$MIRROR_TOKEN git ls-remote "$url"); then
+            echo "::error::Cannot read $owner/$REPO_NAME. Check that MIRROR_TOKEN has access to it."
+            exit 1
+          fi
+          # A tag of this name in the mirror: the release is there, or it is another one.
+          # A refused push may have reached the server, so this runs on every try.
+          if has_ref "$remote" "$tag_ref"; then
+            GH_TOKEN=$MIRROR_TOKEN git fetch --no-tags "$url" "+$tag_ref:refs/mirror/tags/$REF_NAME" || { echo "::error::Could not read tag $REF_NAME of $owner/$REPO_NAME."; exit 1; }
+            if [ "$(git rev-parse "refs/mirror/tags/$REF_NAME^{tree}")" = "$tree" ]; then
+              echo "Release $REF_NAME is already in $owner/$REPO_NAME."
+              release
+              exit 0
+            fi
+            echo "::error::Tag $REF_NAME in $owner/$REPO_NAME has other files. Not replaced."
+            exit 1
+          fi
+          parent=()
+          if has_ref "$remote" "$head_ref"; then
+            GH_TOKEN=$MIRROR_TOKEN git fetch --no-tags "$url" "+$head_ref:refs/mirror/heads/$branch" || { echo "::error::Could not read $branch of $owner/$REPO_NAME."; exit 1; }
+            parent=(-p "$(git rev-parse "refs/mirror/heads/$branch^{commit}")")
+          fi
+          new=$(git commit-tree "$tree" "${parent[@]}" -m "Release $REF_NAME")
+          if GH_TOKEN=$MIRROR_TOKEN git push --atomic "$url" "$new:refs/heads/$branch" "$new:refs/tags/$REF_NAME"; then
+            echo "Pushed release $REF_NAME to $branch and tag $REF_NAME of $owner/$REPO_NAME."
+            release
+            exit 0
+          fi
+          echo "Try $try: the mirror refused the release."
+        done
+        echo "::error::$owner/$REPO_NAME refused release $REF_NAME three times. Nothing was forced."
+        exit 1

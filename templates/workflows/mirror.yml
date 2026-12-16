@@ -1,0 +1,102 @@
+# bot-flow
+name: Mirror
+
+# Runs in the upstream repository. Only a push of a `v*` tag whose commit is on
+# the default branch updates the public mirror. Each release becomes one new
+# commit on the default branch of the mirror, with the files of the tagged
+# commit, and a tag of the same name at that commit; branch and tag move in one
+# atomic push. So the branch of the mirror shows the last mirrored release. The
+# mirror owner is the author and committer of that commit; the name and email
+# come from its public profile, so the profile needs a public email.
+# The history of this repository never reaches the mirror. The mirror's history
+# only grows: pushes are never forced. When the mirror branch moves meanwhile,
+# the commit is made again on the new tip, up to three tries. A mirror tag with
+# other files fails the job.
+#
+# The tag must be vMAJOR.MINOR.PATCH, and not lower than the highest earlier
+# tag of that form: the mirror only moves forward. Another tag fails the job
+# before anything reaches the mirror. The version step is checked on each pull
+# request by prumo.
+#
+# After the push, the job creates a draft release of the tag in the mirror,
+# when it has none. Its notes are the titles of the first-parent commits
+# since the previous tag, without the (#N) and (+N more) marks; the first
+# release has the notes "First release.". The mirror owner edits and
+# publishes the draft.
+#
+# Left out of the mirror commit, when present: AGENTS.md, CLAUDE.md and
+# llms.txt at any depth, the fork flow files sync-fork.yml, upstream-pr.yml
+# and mirror.yml in .github/workflows, .github/workflows/prumo.yml (the prumo
+# workflow, which runs the prumo checks), .github/dependabot.yml, and the folder .prumo/
+# at the top with everything under it. They stay private.
+#
+# Three jobs. `tree` builds the files of the release and uploads them, as one
+# file tree.tar that keeps the file modes, in the artifact mirror-tree. The tree
+# is a git work tree whose index lists the release files, with no commit, so the
+# checks list files with git as in a checkout. `check` runs the checks of the
+# repo on these files. `mirror` pushes the release only when the checks pass.
+#
+# Each repo has .github/workflows/check.yml, with `on: workflow_call` and a
+# string input `tree`. When `tree` is set, it downloads that artifact, extracts
+# tree.tar into an empty folder and runs its full checks there. When `tree` is
+# empty, it checks out the repo. It also has an optional string input `tag`, the
+# release tag. When `tag` is set, its checks fail unless the package version
+# equals the tag without its leading `v` (prumo R15).
+#
+# Secret MIRROR_TOKEN: a fine-grained token of the mirror owner, with Contents
+# and Workflows read and write on the mirror only. The mirror is
+# <token owner>/<this repo name>. When the secret is empty, there is no mirror.
+# A push made with this token starts the workflows of the mirror.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tree:
+    if: ${{ !github.event.repository.fork && github.event.repository.owner.type == 'Organization' && !github.event.deleted }}
+    runs-on: ubuntu-latest
+    outputs:
+      mirror: ${{ steps.tree.outputs.mirror }}
+      tree: ${{ steps.tree.outputs.tree }}
+      previous: ${{ steps.tree.outputs.previous }}
+    steps:
+      - name: Build and upload the tree of the release
+        id: tree
+        uses: rolfsimoes/gh-bot-flow/mirror-tree@v0.19.0
+        with:
+          mirror-token: ${{ secrets.MIRROR_TOKEN }}
+          ref-name: ${{ github.ref_name }}
+          sha: ${{ github.sha }}
+          default-branch: ${{ github.event.repository.default_branch }}
+
+  check:
+    needs: tree
+    if: ${{ needs.tree.outputs.mirror == 'true' }}
+    uses: ./.github/workflows/check.yml
+    with:
+      tree: mirror-tree
+      tag: ${{ github.ref_name }}
+
+  mirror:
+    needs: [tree, check]
+    if: ${{ needs.tree.outputs.mirror == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Push to the mirror
+        uses: rolfsimoes/gh-bot-flow/mirror-push@v0.19.0
+        with:
+          mirror-token: ${{ secrets.MIRROR_TOKEN }}
+          ref-name: ${{ github.ref_name }}
+          sha: ${{ github.sha }}
+          default-branch: ${{ github.event.repository.default_branch }}
+          repo-name: ${{ github.event.repository.name }}
+          checked-tree: ${{ needs.tree.outputs.tree }}
+          previous: ${{ needs.tree.outputs.previous }}

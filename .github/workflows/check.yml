@@ -1,0 +1,85 @@
+name: Check
+
+# The release check. Pull requests run the full suite through prumo.yml and
+# .prumo/check. This workflow is called by mirror.yml with `tree`, the name of
+# the artifact that holds tree.tar, the files of the release. It runs the public
+# suite (make check) and the prumo checks on that tree, with the tag for R15.
+# With `tree` empty it does the same on a checkout.
+
+on:
+  workflow_call:
+    inputs:
+      tree:
+        type: string
+        required: false
+        default: ''
+      tag:
+        description: The release tag. It is passed to prumo R15 as RELEASE_TAG.
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Make empty folders for the tree
+        if: ${{ inputs.tree != '' }}
+        env:
+          IN: ${{ runner.temp }}/check-in
+          OUT: ${{ runner.temp }}/check-tree
+        run: |
+          set -euo pipefail
+          rm -rf "$IN" "$OUT"
+          mkdir -p "$IN" "$OUT"
+
+      - name: Download the tree
+        if: ${{ inputs.tree != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.tree }}
+          path: ${{ runner.temp }}/check-in
+
+      - name: Extract the tree
+        if: ${{ inputs.tree != '' }}
+        env:
+          IN: ${{ runner.temp }}/check-in
+          OUT: ${{ runner.temp }}/check-tree
+        run: |
+          set -euo pipefail
+          tar -C "$OUT" -xf "$IN/tree.tar"
+          echo "CHECK_DIR=$OUT" >>"$GITHUB_ENV"
+
+      - name: Check out
+        if: ${{ inputs.tree == '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use the checkout
+        if: ${{ inputs.tree == '' }}
+        run: echo "CHECK_DIR=$GITHUB_WORKSPACE" >>"$GITHUB_ENV"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+
+      - name: Run the checks
+        run: |
+          set -euo pipefail
+          cd "$CHECK_DIR"
+          make check
+
+      - name: Run the prumo checks
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          cd "$CHECK_DIR"
+          for check in tests/prumo/test_*.sh; do
+            bash "$check"
+          done

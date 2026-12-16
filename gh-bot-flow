@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# gh bot-flow: sets up bot-flow in a GitHub repository. Works with bash 3.2 or newer and gh.
+set -euo pipefail
+
+SOURCE=rolfsimoes/gh-bot-flow
+BRANCH=bot-flow-mirror
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+usage() {
+  cat <<'TEXT'
+Set up bot-flow in a GitHub repository.
+
+USAGE
+  gh bot-flow mirror [OWNER/REPO] [--yes] [--new-token]
+
+COMMANDS
+  mirror   Publish the releases of a private repository in a public one
+
+Without OWNER/REPO, the command uses the repository of the current folder.
+TEXT
+}
+
+mirror_usage() {
+  cat <<'TEXT'
+Publish the releases of a private repository in a public one.
+
+Each version tag of the private repository becomes one commit in a public repository of the same
+name, in your account. The private history stays private.
+
+The private repository must be in a GitHub organization, since the public one has the same name in
+your account. Creating an organization is free: https://github.com/account/organizations/new
+
+USAGE
+  gh bot-flow mirror [OWNER/REPO] [flags]
+
+FLAGS
+  --yes         Do not ask before the changes
+  --new-token   Replace the saved token, for example when it expires
+TEXT
+}
+
+say() { printf '%s\n' "$*"; }
+ok() { printf '  ok  %s\n' "$*"; }
+# die LINE...: each argument is one line; the command ends.
+die() {
+  printf 'bot-flow: %s\n' "$1" >&2
+  shift
+  [ $# -eq 0 ] || printf '  %s\n' "$@" >&2
+  exit 1
+}
+
+confirm() {
+  local answer
+  [ "$YES" = 0 ] || return 0
+  [ -t 0 ] || die "this needs a yes: run it in a terminal, or with --yes."
+  read -r -p "$1 [y/N] " answer
+  case $answer in y | Y | yes) ;; *) say "Nothing was changed."; exit 0 ;; esac
+}
+
+# has_file PATH [REF]: the repository has the file. A failure other than 404 ends the command.
+has_file() {
+  local out
+  if out=$(gh api "repos/$REPO/contents/$1?ref=${2:-$DEFAULT}" --jq .sha 2>&1); then return 0; fi
+  case $out in *"HTTP 404"*) return 1 ;; esac
+  die "could not read $1 of $REPO." "$out"
+}
+
+# put_file PATH FILE: adds the file to the branch, or replaces it there.
+put_file() {
+  local sha args
+  args=(-f "message=Add $1" -f "branch=$BRANCH" -f "content=$(base64 <"$2" | tr -d '\n')")
+  if sha=$(gh api "repos/$REPO/contents/$1?ref=$BRANCH" --jq .sha 2>/dev/null); then
+    args+=(-f "sha=$sha")
+  fi
+  gh api -X PUT "repos/$REPO/contents/$1" "${args[@]}" --silent || die "could not add $1 to $REPO."
+}
+
+# read_token: puts the typed token in TOKEN, without showing it.
+read_token() {
+  TOKEN=
+  if [ -t 0 ]; then
+    read -rs -p "Token (it is not shown): " TOKEN
+    say
+  else
+    IFS= read -r TOKEN || true
+  fi
+  [ -n "$TOKEN" ] || die "no token was given."
+}
+
+# check_token: the token is of this account and can write to the public repository. A ref with a sha
+# that does not exist is refused with 422, or 409 in an empty repository, only after GitHub accepts
+# the permission. So nothing is written.
+check_token() {
+  local login out
+  login=$(GH_TOKEN=$TOKEN gh api user --jq .login 2>/dev/null) || die "GitHub refused the token."
+  [ "$login" = "$ME" ] || die "the token is of $login, not of $ME."
+  out=$(GH_TOKEN=$TOKEN gh api -X POST "repos/$PUBLIC/git/refs" -f ref=refs/heads/bot-flow-check \
+    -f sha=0000000000000000000000000000000000000000 2>&1) || true
+  case $out in
+    *"HTTP 422"* | *"HTTP 409"*) ;;
+    *"HTTP 403"* | *"HTTP 404"*)
+      die "the token cannot write to $PUBLIC." \
+        "Edit it at https://github.com/settings/personal-access-tokens" \
+        "Select the repository $PUBLIC, with Contents and Workflows: Read and write."
+      ;;
+    *) die "could not check the token." "$out" ;;
+  esac
+}
+
+ask_token() {
+  say
+  say "Create a token that can write only to $PUBLIC:"
+  say
+  say "  1. Open this link, signed in as $ME. The permissions are filled in."
+  say "     https://github.com/settings/personal-access-tokens/new?name=bot-flow-mirror&description=Publishes+the+releases+of+${PUBLIC/\//%2F}&target_name=$ME&expires_in=365&contents=write&workflows=write"
+  say "  2. In 'Repository access', choose 'Only select repositories' and $PUBLIC."
+  say "  3. Click 'Generate token', copy it and paste it here."
+  say
+  read_token
+  check_token
+  printf '%s' "$TOKEN" | gh secret set MIRROR_TOKEN --repo "$REPO" >/dev/null ||
+    die "could not save the token in $REPO."
+  TOKEN=
+  ok "the token is saved in $REPO, as the secret MIRROR_TOKEN"
+}
+
+mirror() {
+  local info type fork admin email visibility scopes secrets base text pr
+  local create=0 need_token=1 need_mirror=1 need_check=1
+  REPO='' YES=0 NEW_TOKEN=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --yes) YES=1 ;;
+      --new-token) NEW_TOKEN=1 ;;
+      -h | --help) mirror_usage; exit 0 ;;
+      -*) die "unknown flag $1." "See: gh bot-flow mirror --help" ;;
+      *) [ -z "$REPO" ] || die "only one repository at a time."; REPO=$1 ;;
+    esac
+    shift
+  done
+  if [ -z "$REPO" ]; then
+    REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) ||
+      die "this folder is not a GitHub repository." "Give its name: gh bot-flow mirror OWNER/REPO"
+  fi
+
+  # Look at everything first; change only after the yes.
+  ME=$(gh api user --jq .login) || die "sign in first: gh auth login"
+  info=$(gh api "repos/$REPO" \
+    --jq '[.full_name, .owner.type, .fork, .permissions.admin, .default_branch] | join(" ")' 2>/dev/null) ||
+    die "cannot read $REPO as $ME."
+  read -r REPO type fork admin DEFAULT <<<"$info"
+  [ "$type" = Organization ] || die "$REPO is not in an organization." \
+    "The public copy has the same name in your account, so the private one must be elsewhere." \
+    "An organization is free: https://github.com/account/organizations/new"
+  [ "$fork" = false ] || die "$REPO is a fork. Use the original repository."
+  [ "$admin" = true ] || die "$ME is not an administrator of $REPO." \
+    "If you have another account in gh, change to it: gh auth switch"
+  email=$(gh api user --jq '.email // ""')
+  [ -n "$email" ] || die "your profile has no public email, and each release is signed with it." \
+    "Choose one at https://github.com/settings/profile"
+  scopes=$(gh api user --include 2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes: //p')
+  case ", $scopes," in
+    ", ," | *", workflow,"*) ;;
+    *) die "gh needs permission to add workflow files." "Run: gh auth refresh -s workflow" ;;
+  esac
+
+  PUBLIC=$ME/${REPO#*/}
+  if visibility=$(gh api "repos/$PUBLIC" --jq .visibility 2>&1); then
+    [ "$visibility" = public ] || die "$PUBLIC exists and is $visibility."
+  else
+    case $visibility in *"HTTP 404"*) create=1 ;; *) die "could not read $PUBLIC." "$visibility" ;; esac
+  fi
+  secrets=$(gh secret list --repo "$REPO" --json name --jq '.[].name') ||
+    die "could not read the secrets of $REPO."
+  if [ "$NEW_TOKEN" = 0 ] && grep -qx MIRROR_TOKEN <<<"$secrets"; then need_token=0; fi
+  if has_file .github/workflows/mirror.yml; then need_mirror=0; fi
+  if has_file .github/workflows/check.yml; then
+    need_check=0
+    text=$(gh api "repos/$REPO/contents/.github/workflows/check.yml?ref=$DEFAULT" \
+      -H 'Accept: application/vnd.github.raw') || die "could not read check.yml of $REPO."
+    if ! grep -q workflow_call <<<"$text" || ! grep -Eq '^ +tree:' <<<"$text" ||
+      ! grep -Eq '^ +tag:' <<<"$text"; then
+      die "check.yml of $REPO cannot be called by the mirror." \
+        "It needs the trigger workflow_call, with the inputs tree and tag." \
+        "See an example: https://github.com/$SOURCE/blob/main/.github/workflows/check.yml"
+    fi
+  fi
+
+  say "$REPO  ->  $PUBLIC"
+  say
+  if [ "$create" = 1 ]; then
+    say "  - create the public repository $PUBLIC"
+  else
+    ok "$PUBLIC exists and is public"
+    if [ "$need_mirror" = 1 ] && gh api "repos/$PUBLIC/commits?per_page=1" --silent 2>/dev/null; then
+      say "      NOTE: it has files. Each release is a new commit on top, with only the files of the"
+      say "      release. The old files stay in the history."
+    fi
+  fi
+  if [ "$need_token" = 1 ]; then say "  - save a token in $REPO"; else ok "the token is saved"; fi
+  if [ $((need_mirror + need_check)) -gt 0 ]; then
+    say "  - open a pull request in $REPO with the workflow files"
+  else
+    ok "the workflow files are in place"
+  fi
+  say
+  if [ $((create + need_token + need_mirror + need_check)) -eq 0 ]; then
+    finish
+    return 0
+  fi
+  confirm "Go on?"
+
+  if [ "$create" = 1 ]; then
+    gh repo create "$PUBLIC" --public >/dev/null || die "could not create $PUBLIC."
+    ok "$PUBLIC is created"
+  fi
+  [ "$need_token" = 0 ] || ask_token
+
+  if [ $((need_mirror + need_check)) -gt 0 ]; then
+    if ! gh api "repos/$REPO/git/ref/heads/$BRANCH" --silent 2>/dev/null; then
+      base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) ||
+        die "$REPO has no commits yet."
+      gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/heads/$BRANCH" -f "sha=$base" --silent ||
+        die "could not create the branch $BRANCH in $REPO."
+    fi
+    [ "$need_mirror" = 0 ] || put_file .github/workflows/mirror.yml "$HERE/templates/workflows/mirror.yml"
+    [ "$need_check" = 0 ] || put_file .github/workflows/check.yml "$HERE/templates/check.yml"
+    pr=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json url --jq '.[0].url // ""')
+    if [ -z "$pr" ]; then
+      pr=$(gh pr create --repo "$REPO" --head "$BRANCH" --base "$DEFAULT" \
+        --title "Publish the releases in $PUBLIC" \
+        --body "Each version tag is published in https://github.com/$PUBLIC, after check.yml passes.") ||
+        die "could not open the pull request in $REPO."
+    fi
+    ok "the pull request is open"
+    say
+    say "Accept it, and the mirror is on:"
+    say "  $pr"
+    say
+  fi
+  finish
+}
+
+finish() {
+  say "To publish a version, tag it in $REPO:"
+  say "  git tag v1.0.0"
+  say "  git push origin v1.0.0"
+  say
+  say "The release waits for you as a draft:"
+  say "  https://github.com/$PUBLIC/releases"
+}
+
+case ${1:-} in
+  mirror) shift; mirror "$@" ;;
+  '' | -h | --help | help) usage ;;
+  *) die "unknown command $1." "See: gh bot-flow --help" ;;
+esac

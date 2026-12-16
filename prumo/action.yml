@@ -1,0 +1,66 @@
+name: Prumo
+description: Runs every check of a prumo repo through .prumo/check.
+
+# Checks out the repo with the full history and tags, sets up the language the
+# repo names in .prumo/prumo.toml, and runs `.prumo/check` with the base sha in
+# `PRUMO_BASE_SHA`. A repo without a `.prumo` folder is not a prumo repo; the
+# action then does nothing.
+
+inputs:
+  base-sha:
+    description: The base sha of the pull request, or the sha before the push.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Check out the repo
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+    - name: Read the language
+      id: language
+      shell: bash
+      run: |
+        lang=""
+        if [ -f .prumo/prumo.toml ]; then
+          lang=$(sed -n 's/^[[:space:]]*language[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' .prumo/prumo.toml | head -n 1) || true
+        fi
+        echo "language=$lang" >> "$GITHUB_OUTPUT"
+    - name: Set up Node
+      if: ${{ steps.language.outputs.language == 'javascript' }}
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: lts/*
+        package-manager-cache: false
+    - name: Set up R
+      if: ${{ steps.language.outputs.language == 'r' }}
+      uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+    - name: Install the R dependencies
+      if: ${{ steps.language.outputs.language == 'r' }}
+      uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+      with:
+        needs: check
+        extra-packages: any::lintr, any::pkgload
+        cache: false
+    - name: Run .prumo/check
+      shell: bash
+      env:
+        PRUMO_BASE_SHA: ${{ inputs.base-sha }}
+      run: |
+        set -euo pipefail
+        if [ ! -e .prumo ]; then
+          echo "no .prumo: not a prumo repo"
+          exit 0
+        fi
+        if [ ! -x .prumo/check ] || [ -d .prumo/check ]; then
+          echo "::error::.prumo exists but .prumo/check is missing or not executable"
+          exit 1
+        fi
+        ./.prumo/check

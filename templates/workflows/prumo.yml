@@ -1,0 +1,25 @@
+# bot-flow
+name: Prumo
+
+# Runs every check of a prumo repo through `.prumo/check`, with the full
+# history and tags, and gives the base sha in `PRUMO_BASE_SHA`: the base of the
+# pull request, or the sha before the push. A repo without a `.prumo` folder is
+# not a prumo repo; the job then does nothing.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  prumo:
+    if: ${{ github.event.repository.owner.type == 'Organization' && !github.event.repository.fork }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run the prumo checks
+        uses: rolfsimoes/gh-bot-flow/prumo@v0.19.0
+        with:
+          base-sha: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}

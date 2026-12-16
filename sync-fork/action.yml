@@ -1,0 +1,119 @@
+name: Sync fork
+description: Moves a branch of the fork to the pushed commit, and resets a merged dev.
+
+# Only API calls, no checkout: a fork shares the commits of its upstream, so a
+# fork branch can point to a commit made upstream. When the fork token is
+# empty, there is no fork sync. Every value comes in as an input.
+
+inputs:
+  fork-token:
+    description: Token of the fork owner that can write to the fork. Empty means no fork sync.
+    required: false
+    default: ''
+  repo-name:
+    description: Name of the upstream repository.
+    required: true
+  branch:
+    description: The pushed branch.
+    required: true
+  sha:
+    description: The pushed commit.
+    required: true
+  default-branch:
+    description: The default branch of the upstream repository.
+    required: true
+  upstream:
+    description: The upstream repository as owner/name.
+    required: true
+  token:
+    description: The token of the upstream repository.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Sync the fork branch
+      shell: bash
+      env:
+        FORK_TOKEN: ${{ inputs.fork-token }}
+        REPO_NAME: ${{ inputs.repo-name }}
+        BRANCH: ${{ inputs.branch }}
+        SHA: ${{ inputs.sha }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        UPSTREAM: ${{ inputs.upstream }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        if [ -z "$FORK_TOKEN" ]; then
+          echo "no fork sync"
+          exit 0
+        fi
+        # fork_api ARGS: gh api with the fork token; GH_TOKEN stays the upstream one.
+        fork_api() { GH_TOKEN=$FORK_TOKEN gh api "$@"; }
+        owner=$(fork_api user --jq .login)
+        fork="$owner/$REPO_NAME"
+
+        # move_branch NAME FORCE: points the fork branch to SHA. Right after a push the fork may not
+        # see the new commit yet ("Object does not exist"); then it tries again for up to a minute.
+        move_branch() {
+          local try err
+          for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            if err=$(fork_api -X PATCH "repos/$fork/git/refs/heads/$1" \
+              -f "sha=$SHA" -F "force=$2" --silent 2>&1); then
+              return 0
+            fi
+            [[ $err == *"Object does not exist"* ]] || break
+            sleep 5
+          done
+          echo "$err" >&2
+          [[ $err != *"not a fast forward"* ]] || return 2
+          return 1
+        }
+
+        # branch_sha NAME: the sha of the fork branch, or nothing. A failed lookup stops the job.
+        branch_sha() {
+          fork_api "repos/$fork/git/matching-refs/heads/$1" \
+            --jq ".[] | select(.ref == \"refs/heads/$1\") | .object.sha"
+        }
+
+        sha_now=$(branch_sha "$BRANCH")
+        if [ -z "$sha_now" ]; then
+          echo "the fork has no branch $BRANCH; nothing to sync."
+          exit 0
+        fi
+        rc=0
+        move_branch "$BRANCH" false || rc=$?
+        if [ "$rc" = 2 ]; then
+          echo "::error::$fork $BRANCH has commits of its own. Nothing was forced."
+          exit 1
+        elif [ "$rc" != 0 ]; then
+          echo "::error::Could not update $fork $BRANCH."
+          exit 1
+        fi
+        echo "Synced $BRANCH of $fork."
+
+        [ "$BRANCH" = "$DEFAULT_BRANCH" ] || exit 0
+
+        # Reset dev when its last pull request was merged and nothing was pushed since.
+        dev_sha=$(branch_sha dev)
+        [ -n "$dev_sha" ] || exit 0
+        open=$(gh api "repos/$UPSTREAM/pulls?state=open&head=$owner:dev" --jq length)
+        if [ "$open" != "0" ]; then
+          echo "dev has an open pull request; left as is."
+          exit 0
+        fi
+        q="state=closed&head=$owner:dev&sort=updated&direction=desc&per_page=1"
+        last=$(gh api "repos/$UPSTREAM/pulls?$q" \
+          --jq '.[0] | select(.merged_at != null) | .head.sha')
+        if [ "$last" != "$dev_sha" ]; then
+          echo "dev is not the head of a merged pull request; left as is."
+          exit 0
+        fi
+        # Read dev again right before the forced update, to keep a push made meanwhile.
+        dev_now=$(branch_sha dev)
+        if [ "$dev_now" != "$dev_sha" ]; then
+          echo "dev moved; left as is."
+          exit 0
+        fi
+        move_branch dev true
+        echo "dev reset to $DEFAULT_BRANCH ($SHA)."

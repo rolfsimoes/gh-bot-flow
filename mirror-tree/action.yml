@@ -1,0 +1,143 @@
+name: Mirror tree
+description: Builds the files of a release for the public mirror and uploads them.
+
+# Builds the files of the tagged commit, without the left-out files, as one
+# file tree.tar that keeps the file modes, in the artifact mirror-tree, and the
+# list of dropped paths in the artifact mirror-meta. The tree is a git work tree
+# whose index lists the release files, with no commit, so the checks list files
+# with git as in a checkout. Outputs: `mirror` (true or false), `tree` (the git
+# tree of the release) and `previous` (the last earlier release tag).
+#
+# Left out of the mirror commit, when present: AGENTS.md, CLAUDE.md and
+# llms.txt at any depth, the fork flow files sync-fork.yml, upstream-pr.yml
+# and mirror.yml in .github/workflows, .github/workflows/prumo.yml (the prumo
+# workflow, which runs the prumo checks), .github/dependabot.yml, and the folder .prumo/
+# at the top with everything under it. They stay private.
+
+inputs:
+  mirror-token:
+    description: Token of the mirror owner. Empty means no mirror.
+    required: false
+    default: ''
+  ref-name:
+    description: The release tag.
+    required: true
+  sha:
+    description: The commit of the tag.
+    required: true
+  default-branch:
+    description: The default branch of the repository.
+    required: true
+
+outputs:
+  mirror:
+    description: true when the release goes to the mirror.
+    value: ${{ steps.tree.outputs.mirror }}
+  tree:
+    description: The git tree of the release files.
+    value: ${{ steps.tree.outputs.tree }}
+  previous:
+    description: The highest earlier release tag, or empty.
+    value: ${{ steps.tree.outputs.previous }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check out
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Build the tree of the release
+      id: tree
+      shell: bash
+      env:
+        MIRROR_TOKEN: ${{ inputs.mirror-token }}
+        REF_NAME: ${{ inputs.ref-name }}
+        SHA: ${{ inputs.sha }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+      run: |
+        set -euo pipefail
+        if [ -z "$MIRROR_TOKEN" ]; then
+          echo "no mirror"
+          echo "mirror=false" >>"$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if ! git merge-base --is-ancestor "$SHA" "origin/$DEFAULT_BRANCH"; then
+          echo "::error::Tag $REF_NAME is not on the default branch $DEFAULT_BRANCH; not mirrored."
+          exit 1
+        fi
+        # The tag is vMAJOR.MINOR.PATCH, not lower than the highest earlier tag of that form.
+        num='(0|[1-9][0-9]*)'
+        form="^v$num\\.$num\\.$num\$"
+        if ! [[ $REF_NAME =~ $form ]]; then
+          echo "::error::Tag $REF_NAME is not of the form vMAJOR.MINOR.PATCH; not mirrored."
+          exit 1
+        fi
+        previous=$(git tag --list 'v*' | grep -Ex "$form" | grep -Fxv "$REF_NAME" | sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1 || true)
+        if [ -n "$previous" ]; then
+          if [ "$(printf '%s\n%s\n' "$previous" "$REF_NAME" | sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1)" != "$REF_NAME" ]; then
+            echo "::error::Tag $REF_NAME is lower than the last release $previous; not mirrored."
+            exit 1
+          fi
+        fi
+        echo "previous=$previous" >>"$GITHUB_OUTPUT"
+        # The tree of the tagged commit, without the left-out files. A temporary
+        # index keeps the checkout untouched.
+        files=$RUNNER_TEMP/mirror-files
+        pack=$RUNNER_TEMP/mirror-tree
+        meta=$RUNNER_TEMP/mirror-meta
+        rm -rf "$files" "$pack" "$meta"
+        mkdir -p "$files" "$pack" "$meta"
+        idx=$(mktemp -u)
+        list=$(mktemp)
+        trap 'rm -f "$idx" "$list"' EXIT
+        GIT_INDEX_FILE=$idx git read-tree "$SHA"
+        git ls-tree -r -z --name-only "$SHA" >"$list"
+        while IFS= read -r -d '' path; do
+          case "$path" in
+            .prumo/*) printf '%s\0' "$path"; continue ;;
+          esac
+          case "${path##*/}" in
+            AGENTS.md|CLAUDE.md|llms.txt) ;;
+            *)
+              case "$path" in
+                .github/workflows/sync-fork.yml|.github/workflows/upstream-pr.yml|.github/workflows/mirror.yml|.github/workflows/prumo.yml|.github/dependabot.yml) ;;
+                *) continue ;;
+              esac
+              ;;
+          esac
+          printf '%s\0' "$path"
+        done <"$list" >"$meta/dropped"
+        GIT_INDEX_FILE=$idx git update-index -z --force-remove --stdin <"$meta/dropped"
+        tree=$(GIT_INDEX_FILE=$idx git write-tree)
+        # The files of that tree, for the check job. A tar keeps the file modes.
+        GIT_INDEX_FILE=$idx git checkout-index -a -f --prefix="$files/"
+        # A git work tree whose index lists every release file, ignored ones too.
+        git -C "$files" init -q
+        git -C "$files" add -A -f
+        tar -C "$files" -cf "$pack/tree.tar" .
+        echo "tree=$tree" >>"$GITHUB_OUTPUT"
+        echo "mirror=true" >>"$GITHUB_OUTPUT"
+
+
+    - name: Upload the files of the release
+      if: ${{ steps.tree.outputs.mirror == 'true' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: mirror-tree
+        path: ${{ runner.temp }}/mirror-tree/tree.tar
+        if-no-files-found: error
+        retention-days: 1
+        overwrite: true
+
+    - name: Upload the list of dropped paths
+      if: ${{ steps.tree.outputs.mirror == 'true' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: mirror-meta
+        path: ${{ runner.temp }}/mirror-meta
+        if-no-files-found: error
+        retention-days: 1
+        overwrite: true

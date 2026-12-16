@@ -1,0 +1,93 @@
+name: Upstream pull request
+description: Opens, or updates, the pull request of the fork branch dev in the upstream repository.
+
+# Runs in the fork. Opens a pull request in the upstream repository, from
+# <fork owner>:dev into the upstream default branch. Whoever merged the last
+# pull request upstream is assigned and asked to review. Every value comes in
+# as an input.
+
+inputs:
+  pr-token:
+    description: Token of the fork owner that can read the fork and open pull requests upstream.
+    required: false
+    default: ''
+  repo-token:
+    description: The token of this repository.
+    required: true
+  head-owner:
+    description: The owner of the fork.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Open the pull request
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.pr-token }}
+        REPO_TOKEN: ${{ inputs.repo-token }}
+        HEAD_OWNER: ${{ inputs.head-owner }}
+      run: |
+        set -euo pipefail
+        if [ -z "$GH_TOKEN" ]; then
+          echo "::error::Secret UPSTREAM_PR_TOKEN is not set."
+          exit 1
+        fi
+        upstream=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name // empty')
+        if [ -z "$upstream" ]; then
+          echo "::error::$GITHUB_REPOSITORY is not a fork."
+          exit 1
+        fi
+        head="$HEAD_OWNER:dev"
+
+        echo "Upstream: $upstream"
+
+        # Assign whoever merged the last pull request upstream and ask them to
+        # review; a refusal only warns.
+        notify() {
+          local number=$1 last login
+          last=$(gh api "repos/$upstream/pulls?state=closed&sort=updated&direction=desc&per_page=20" \
+            --jq '[.[] | select(.merged_at != null)][0].number // empty') || last=""
+          login=""
+          if [ -n "$last" ]; then
+            login=$(gh api "repos/$upstream/pulls/$last" --jq '.merged_by.login // empty') || login=""
+          fi
+          if [ -z "$login" ] || [ "$login" = "$HEAD_OWNER" ]; then
+            echo "::warning::No one to assign: no merged pull request upstream."
+            return 0
+          fi
+          gh api -X POST "repos/$upstream/issues/$number/assignees" -f "assignees[]=$login" \
+            --jq '[.assignees[].login] | join(" ")' || echo "::warning::Could not assign $login."
+          gh api -X POST "repos/$upstream/pulls/$number/requested_reviewers" -f "reviewers[]=$login" \
+            --jq '[.requested_reviewers[].login] | join(" ")' || echo "::warning::Could not ask $login to review."
+        }
+
+        existing=$(gh api "repos/$upstream/pulls?state=open&head=$head" --jq '.[0].number // empty')
+        if [ -n "$existing" ]; then
+          echo "Updated: https://github.com/$upstream/pull/$existing"
+          notify "$existing"
+          exit 0
+        fi
+
+        base=$(gh api "repos/$upstream" --jq .default_branch)
+        # The commits are read in the fork, whose base branch follows upstream:
+        # the token of upstream does not reach the fork.
+        GH_TOKEN="$REPO_TOKEN" gh api "repos/$GITHUB_REPOSITORY/compare/$base...dev" > compare.json
+        ahead=$(jq .ahead_by compare.json)
+        if [ "$ahead" = "0" ]; then
+          echo "dev has nothing that $base lacks; no pull request."
+          exit 0
+        fi
+        title=$(jq -r '.commits[-1].commit.message | split("\n")[0]' compare.json)
+        if [ "$ahead" != "1" ]; then
+          title="$title (+$((ahead - 1)) more)"
+        fi
+        jq -r '.commits[] | "- " + (.commit.message | split("\n")[0])' compare.json > body.md
+
+        if ! gh api -X POST "repos/$upstream/pulls" \
+          -f title="$title" -f head="$head" -f base="$base" -F body=@body.md > pr.json; then
+          jq -c '{message, errors}' pr.json || cat pr.json
+          exit 1
+        fi
+        echo "Opened: $(jq -r .html_url pr.json)"
+        notify "$(jq -r .number pr.json)"

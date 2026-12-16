@@ -1,0 +1,1166 @@
+#!/usr/bin/env bash
+# Public checks for bot-flow: tests of the files the mirror keeps. No network.
+# The tests of the files the mirror leaves out are in .prumo/tests/test_flow.sh.
+# Prints "ok N - name" or "not ok N - name", then runs the prumo checks of tests/prumo;
+# exits 1 if any check fails.
+# The t_ functions are called by main in tests/lib.sh, which shellcheck does not follow here.
+# shellcheck disable=SC2317,SC2329
+set -u
+
+# shellcheck source=tests/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+ensure_pyyaml || exit 1
+
+# ---------- all flow files ----------
+
+t_version_file_is_0_19_0() {
+  setup
+  req eq "$VERSION" 0.19.0
+}
+
+t_no_action_has_a_secret_or_a_credential_url_in_a_run_block_and_none_reads_secrets() {
+  setup
+  local f
+  acts_exist || return 1
+  for f in "${ALL_ACT[@]}"; do
+    # shellcheck disable=SC2016
+    if run_blocks "$f" | grep -Eq 'secrets\.|https://[^[:space:]]*@|x-access-token|Authorization'; then
+      echo "# a secret or a credential url in a run block of $f" >&2
+      return 1
+    fi
+    if grep -v '^[[:space:]]*#' "$f" | grep -Fq 'secrets.'; then
+      echo "# secrets. in $f" >&2
+      return 1
+    fi
+  done
+}
+
+# Secrets and github values come in as inputs, so an action never reads these contexts itself.
+t_no_action_reads_the_github_context_in_an_expression() {
+  setup
+  local f
+  acts_exist || return 1
+  for f in "${ALL_ACT[@]}"; do
+    if grep -v '^[[:space:]]*#' "$f" | grep -Eq '\$\{\{[^}]*(secrets|github)\.'; then
+      echo "# a secrets or github expression in $f" >&2
+      return 1
+    fi
+  done
+}
+
+t_no_expression_inside_any_run_block_of_the_actions() {
+  setup
+  local f
+  acts_exist || return 1
+  for f in "${ALL_ACT[@]}"; do
+    req test -n "$(run_blocks "$f")" || return 1
+    # shellcheck disable=SC2016
+    if run_blocks "$f" | grep -Fq '${{'; then
+      echo "# \${{ inside a run block of $f" >&2
+      return 1
+    fi
+  done
+}
+
+t_action_files_and_templates_are_valid_yaml() {
+  setup
+  need_pyyaml || return 1
+  acts_exist && tpls_exist || return 1
+  req python3 -I -c 'import sys, yaml
+for p in sys.argv[1:]:
+    yaml.safe_load(open(p))' "${ALL_ACT[@]}" "${ALL_TPL[@]}"
+}
+
+t_each_action_is_a_composite_action_with_a_name_a_description_and_shell_on_every_run_step() {
+  setup
+  local f
+  acts_exist || return 1
+  for f in "${ALL_ACT[@]}"; do
+    req yaml_py "$f" 'assert d["runs"]["using"] == "composite", d.get("runs")
+assert d.get("name") and d.get("description"), sorted(d)
+st = d["runs"]["steps"]
+assert st
+for s in st:
+    assert ("run" in s) != ("uses" in s), s
+    if "run" in s:
+        assert s.get("shell") == "bash", s' || return 1
+  done
+}
+
+t_every_external_uses_in_the_actions_is_pinned_by_a_full_sha_with_a_version_comment() {
+  setup
+  local f
+  acts_exist || return 1
+  for f in "${ALL_ACT[@]}"; do
+    if grep -E '^[[:space:]]*(- )?uses:' "$f" | grep -Fv 'uses: ./' \
+      | grep -Evq '@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+[[:space:]]*$'; then
+      echo "# unpinned uses in $f" >&2
+      return 1
+    fi
+  done
+}
+
+t_the_templates_use_only_the_bot_flow_actions_at_the_version_and_the_repo_check() {
+  setup
+  local f
+  tpls_exist || return 1
+  for f in "${ALL_TPL[@]}"; do
+    if grep -E '^[[:space:]]*(- )?uses:' "$f" | grep -Fv 'uses: ./.github/workflows/check.yml' \
+      | grep -Evq "uses:[[:space:]]*rolfsimoes/gh-bot-flow/[a-z-]+@v${VERSION}[[:space:]]*\$"; then
+      echo "# another uses in $f" >&2
+      return 1
+    fi
+    ! grep -Eq 'uses:[[:space:]]*\./[a-z]' "$f" || { echo "# local action in $f" >&2; return 1; }
+  done
+}
+
+t_the_templates_folder_holds_exactly_the_four_callers() {
+  setup
+  req eq "$(find "$TWFDIR" -mindepth 1 -printf "%f\n" 2>/dev/null | sort | tr '\n' ' ')" \
+    "mirror.yml prumo.yml sync-fork.yml upstream-pr.yml "
+}
+
+t_sync_fork_yml_uses_only_the_api() {
+  setup
+  req test -f "$ACT_SF" || return 1
+  ! grep -Eq 'uses:|git (push|ls-remote|fetch|clone)|GIT_ASKPASS|FORK_SYNC_KEY' "$ACT_SF" || return 1
+  # The fork token is only the GH_TOKEN of the fork calls.
+  # shellcheck disable=SC2016
+  req eq "$(run_blocks "$ACT_SF" | grep -c 'FORK_TOKEN')" 2 \
+    && run_blocks "$ACT_SF" | grep -Fq 'fork_api() { GH_TOKEN=$FORK_TOKEN gh api "$@"; }'
+}
+
+# ---------- check.yml and the dependabot files, static ----------
+
+t_check_yml_is_a_reusable_workflow_with_an_optional_string_input_tree() {
+  setup
+  req test -f "$CF" || return 1
+  need_pyyaml || return 1
+  req python3 -I -c 'import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+p = d.get("on") if "on" in d else d.get(True)
+assert list(p) == ["workflow_call"], list(p)
+i = p["workflow_call"]["inputs"]
+assert sorted(i) == ["tag", "tree"], list(i)
+assert i["tree"]["type"] == "string", i["tree"]
+assert not i["tree"].get("required", False), i["tree"]
+assert d["permissions"] == {"contents": "read"}, d.get("permissions")' "$CF"
+}
+
+t_check_yml_of_bot_flow_declares_the_optional_string_input_tag_and_uses_it() {
+  setup
+  req test -f "$CF" || return 1
+  need_pyyaml || return 1
+  req python3 -I -c 'import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+p = d.get("on") if "on" in d else d.get(True)
+i = p["workflow_call"]["inputs"]
+assert sorted(i) == ["tag", "tree"], list(i)
+assert i["tag"]["type"] == "string", i["tag"]
+assert not i["tag"].get("required", False), i["tag"]
+assert i["tag"].get("default", "") == "", i["tag"]
+desc = str(i["tag"].get("description", ""))
+assert "no package version" not in desc and "no mirror" not in desc, desc' "$CF" \
+    && req grep -Fq 'inputs.tag' "$CF"
+}
+
+t_check_yml_downloads_the_tree_artifact_or_checks_out_and_runs_make_check_and_the_prumo_checks() {
+  setup
+  req test -f "$CF" || return 1
+  req grep -Eq 'uses:[[:space:]]*actions/download-artifact@[0-9a-f]{40}' "$CF" \
+    && req grep -Eq 'uses:[[:space:]]*actions/checkout@[0-9a-f]{40}' "$CF" \
+    && req grep -Fq 'tree.tar' "$CF" \
+    && ! grep -Fq 'pip install' "$CF" \
+    && ! grep -Fq 'is not v' "$CF" \
+    && run_blocks "$CF" | grep -Fq 'make check' \
+    && run_blocks "$CF" | grep -Fq 'tests/prumo/test_' \
+    && req eq "$(top_permissions "$CF")" "contents:read"
+}
+
+# The prumo checks run in a step whose env has RELEASE_TAG from inputs.tag (R15 reads it).
+t_check_yml_runs_the_prumo_checks_with_release_tag_from_the_tag_input() {
+  setup
+  req test -f "$CF" || return 1
+  need_pyyaml || return 1
+  # shellcheck disable=SC2016
+  req python3 -I -c 'import sys, re, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+steps = d["jobs"]["check"]["steps"]
+mk = [s for s in steps if "make check" in str(s.get("run", ""))]
+pr = [s for s in steps if "tests/prumo/test_" in str(s.get("run", ""))]
+assert mk and pr, (len(mk), len(pr))
+for s in pr:
+    e = (s.get("env") or {}).get("RELEASE_TAG", "")
+    assert re.fullmatch(r"\$\{\{\s*inputs\.tag\s*\}\}", str(e)), e
+    assert "inputs.tree" not in str(s.get("if", "")), s.get("if")
+for s in mk:
+    assert "inputs.tree" not in str(s.get("if", "")), s.get("if")' "$CF"
+}
+
+# test.yml is gone: the pull request runs the whole suite through prumo.yml and .prumo/check.
+t_test_yml_does_not_exist() {
+  setup
+  req test ! -e "$WFDIR/test.yml"
+}
+
+t_check_yml_has_no_expression_in_a_run_block_and_no_secret() {
+  setup
+  req test -f "$CF" || return 1
+  req test -n "$(run_blocks "$CF")" || return 1
+  # shellcheck disable=SC2016
+  ! run_blocks "$CF" | grep -Fq '${{' && ! grep -Fq 'secrets.' "$CF"
+}
+
+# Dependabot reads exclude-paths as globs relative to the directory, so there is no leading slash.
+# The callers hold bot-flow tags, which Dependabot moves, so nothing is excluded.
+t_templates_dependabot_yml_updates_github_actions_weekly_at_the_root_and_excludes_nothing() {
+  setup
+  req test -f "$TDEP" || return 1
+  need_pyyaml || return 1
+  req python3 -I -c 'import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+assert d["version"] == 2, d
+u = d["updates"]
+assert len(u) == 1, u
+u = u[0]
+assert u["package-ecosystem"] == "github-actions", u
+assert u.get("directory") == "/" or u.get("directories") == ["/"], u
+assert u["schedule"]["interval"] == "weekly", u
+assert "exclude-paths" not in u, u' "$TDEP"
+}
+
+t_sync_fork_template_permissions_are_contents_read_and_pull_requests_read() {
+  setup
+  req eq "$(top_permissions "$TWFDIR/sync-fork.yml" | sort | tr '\n' ' ')" "contents:read pull-requests:read "
+}
+
+t_sync_fork_template_job_if_skips_a_branch_delete() {
+  setup
+  req eq "$(job_if_lines "$TWFDIR/sync-fork.yml" | grep -Fc '!github.event.deleted')" 1
+}
+
+t_sync_fork_yml_the_only_forced_update_is_dev() {
+  setup
+  local calls
+  req test -f "$ACT_SF" || return 1
+  calls=$(run_blocks "$ACT_SF" | grep -E '^[[:space:]]+move_branch ' | sed 's/^ *//; s/ ||.*//')
+  # shellcheck disable=SC2016
+  req eq "$calls" 'move_branch "$BRANCH" false
+move_branch dev true'
+}
+
+t_mirror_yml_checks_that_a_tag_commit_is_on_the_default_branch() {
+  setup
+  # shellcheck disable=SC2016
+  mir_runs | grep -Fq 'merge-base --is-ancestor "$SHA" "origin/$DEFAULT_BRANCH"' || return 1
+}
+
+t_mirror_yml_makes_one_release_commit_by_the_mirror_owner() {
+  setup
+  local r
+  r=$(mir_runs)
+  req test -n "$r" || return 1
+  # shellcheck disable=SC2016
+  printf '%s\n' "$r" | grep -Fq 'commit-tree' \
+    && printf '%s\n' "$r" | grep -Fq 'Release $REF_NAME' \
+    && printf '%s\n' "$r" | grep -Fq 'GIT_AUTHOR_NAME' \
+    && printf '%s\n' "$r" | grep -Fq 'GIT_AUTHOR_EMAIL' \
+    && printf '%s\n' "$r" | grep -Fq 'GIT_COMMITTER_NAME' \
+    && printf '%s\n' "$r" | grep -Fq 'GIT_COMMITTER_EMAIL' \
+    && printf '%s\n' "$r" | grep -Fq 'refs/heads/$DEFAULT_BRANCH' \
+    && printf '%s\n' "$r" | grep -Fq 'refs/tags/$REF_NAME'
+}
+
+# The mirror push is a local path in the dry runs, so no credential helper is called there. The
+# token reaches git only if each mirror push, fetch and ls-remote line sets GH_TOKEN for that
+# command; checked on the text.
+t_mirror_yml_every_git_push_and_fetch_line_passes_the_token_as_gh_token() {
+  setup
+  local lines bad
+  lines=$(mir_runs | grep -E 'git (push|fetch|ls-remote)' || true)
+  req test -n "$lines" || return 1
+  printf '%s\n' "$lines" | grep -Eq 'git push' || return 1
+  printf '%s\n' "$lines" | grep -Eq 'git fetch' || return 1
+  # shellcheck disable=SC2016
+  bad=$(printf '%s\n' "$lines" | grep -Evc 'GH_TOKEN=\$MIRROR_TOKEN git (push|fetch|ls-remote)' || true)
+  req eq "$bad" 0
+}
+
+t_mirror_yml_pushes_branch_and_tag_in_one_atomic_push() {
+  setup
+  local pushes
+  pushes=$(mir_runs | grep -E 'git push' || true)
+  req eq "$(printf '%s\n' "$pushes" | grep -c .)" 1 || return 1
+  # shellcheck disable=SC2016
+  printf '%s\n' "$pushes" | grep -Fq 'GH_TOKEN=$MIRROR_TOKEN git push --atomic "$url" ' \
+    && printf '%s\n' "$pushes" | grep -Fq '"$new:refs/heads/' \
+    && printf '%s\n' "$pushes" | grep -Fq '"$new:refs/tags/$REF_NAME"'
+}
+
+t_mirror_yml_reads_the_mirror_default_branch_with_ls_remote_symref() {
+  setup
+  # shellcheck disable=SC2016
+  mir_runs | grep -E 'git ls-remote' | grep -Fq -- '--symref' \
+    && mir_runs | grep -E 'git ls-remote' | grep -Fq 'GH_TOKEN=$MIRROR_TOKEN git ls-remote'
+}
+
+t_mirror_yml_reads_the_profile_with_one_api_call_and_tsv() {
+  setup
+  req eq "$(mir_runs | grep -c 'gh api user')" 1 || return 1
+  mir_runs | grep 'gh api user' | grep -Fq '@tsv'
+}
+
+# Honest limit: this checks the text of each line (a guard on the same line), not what the guard
+# prints; the dry run of a failed setup-git checks the printed error.
+t_mirror_yml_setup_git_and_fetch_lines_are_guarded() {
+  setup
+  local f
+  req test -n "$(mir_runs | grep -E 'gh auth setup-git')" || return 1
+  req test -n "$(mir_runs | grep -E 'git fetch')" || return 1
+  f=$(mir_runs | grep -E 'gh auth setup-git|git fetch' | grep -Evc 'if !|\|\| ' || true)
+  req eq "$f" 0
+}
+
+t_readme_mirror_section_says_to_push_release_tags_in_order() {
+  setup
+  local sec
+  sec=$(awk '/^## Public mirror/ { on = 1; next } on && /^## / { exit } on' "$ROOT/docs/reference.md" | tr '\n' ' ')
+  req test -n "$sec" && printf '%s\n' "$sec" | grep -Fq 'in order'
+}
+
+t_readme_mirror_section_says_each_release_is_one_commit_by_the_mirror_owner() {
+  setup
+  local sec
+  sec=$(awk '/^## Public mirror/ { on = 1; next } on && /^## / { exit } on' "$ROOT/docs/reference.md" | tr '\n' ' ')
+  # shellcheck disable=SC2016
+  req test -n "$sec" \
+    && printf '%s\n' "$sec" | grep -Eqi 'only[^.]*`v\*` tag[^.]*default branch' \
+    && printf '%s\n' "$sec" | grep -Eqi 'each release is one commit[^.]*mirror owner' \
+    && printf '%s\n' "$sec" | grep -Eqi 'more than three tags' \
+    && printf '%s\n' "$sec" | grep -Eqi 'one by one'
+}
+
+t_readme_setup_says_the_mirror_owner_needs_a_public_email() {
+  setup
+  local sec
+  sec=$(awk '/^## Setup of a repo/ { on = 1; next } on && /^## / { exit } on' "$ROOT/docs/reference.md" | tr '\n' ' ')
+  req test -n "$sec" && printf '%s\n' "$sec" | grep -Fq 'public email'
+}
+
+t_readme_mirror_section_says_the_branch_shows_the_last_mirrored_release() {
+  setup
+  local sec
+  sec=$(awk '/^## Public mirror/ { on = 1; next } on && /^## / { exit } on' "$ROOT/docs/reference.md" | tr '\n' ' ')
+  req test -n "$sec" && printf '%s\n' "$sec" | grep -Eqi 'shows the last mirrored release'
+}
+
+t_check_yml_dry_run_a_tag_equal_to_v_and_the_version_runs_the_checks() {
+  dry_can_run || return 1
+  check_dry 0.18.0 v0.18.0
+  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && ! grep -Fq 'does not match' "$T/out"
+}
+
+t_check_yml_dry_run_a_tag_that_differs_from_the_version_fails() {
+  dry_can_run || return 1
+  check_dry 0.18.0 v0.18.1
+  req test "$RC" -ne 0 && req grep -Fq 'R15: release tag v0.18.1 does not match version v0.18.0' "$T/out"
+}
+
+t_check_yml_dry_run_a_tag_older_than_the_version_fails() {
+  dry_can_run || return 1
+  check_dry 0.18.0 v0.17.0
+  req test "$RC" -ne 0 && req grep -Fq 'R15: release tag v0.17.0 does not match version v0.18.0' "$T/out"
+}
+
+t_check_yml_dry_run_a_tag_without_the_v_fails() {
+  dry_can_run || return 1
+  check_dry 0.18.0 0.18.0
+  req test "$RC" -ne 0 && req grep -Fq 'R15: release tag 0.18.0 does not match version v0.18.0' "$T/out"
+}
+
+t_check_yml_dry_run_an_empty_tag_skips_the_rule() {
+  dry_can_run || return 1
+  check_dry 9.9.9 ''
+  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && req grep -Fq 'R15: skipped' "$T/out"
+}
+
+t_check_yml_dry_run_a_checkout_without_a_tree_passes_with_the_right_tag() {
+  dry_can_run || return 1
+  check_dry 0.18.0 v0.18.0 checkout
+  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && ! grep -Fq 'does not match' "$T/out"
+}
+
+t_check_yml_dry_run_a_checkout_without_a_tree_fails_with_a_wrong_tag() {
+  dry_can_run || return 1
+  check_dry 0.18.0 v0.19.0 checkout
+  req test "$RC" -ne 0 && req grep -Fq 'R15: release tag v0.19.0 does not match version v0.18.0' "$T/out"
+}
+
+# On a GitHub runner, the outer GITHUB_WORKSPACE and CHECK_DIR point to the real checkout. The dry
+# run must use its own work tree, here with another VERSION, never the outer one.
+t_check_yml_dry_run_a_checkout_ignores_the_workspace_of_the_runner() {
+  dry_can_run || return 1
+  local outer
+  outer=$(mktemp -d)
+  printf '9.9.9\n' >"$outer/VERSION"
+  GITHUB_WORKSPACE=$outer CHECK_DIR=$outer check_dry 0.18.0 v0.18.0 checkout
+  rm -rf "$outer"
+  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && ! grep -Fq 'does not match' "$T/out"
+}
+
+t_check_yml_dry_run_a_checkout_without_a_tree_and_an_empty_tag_skips_the_rule() {
+  dry_can_run || return 1
+  check_dry 0.18.0 '' checkout
+  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && req grep -Fq 'R15: skipped' "$T/out"
+}
+
+t_readme_mirror_section_names_the_files_left_out() {
+  setup
+  local sec w
+  sec=$(awk '/^## Public mirror/ { on = 1; next } on && /^## / { exit } on' "$ROOT/docs/reference.md" | tr '\n' ' ')
+  req test -n "$sec" || return 1
+  for w in AGENTS.md CLAUDE.md llms.txt sync-fork.yml upstream-pr.yml mirror.yml prumo.yml; do
+    printf '%s\n' "$sec" | grep -Fq -- "$w" || { echo "# not named: $w" >&2; return 1; }
+  done
+  printf '%s\n' "$sec" | grep -Eqi 'left out|not (copied|mirrored|included)|excluded|omitted'
+}
+
+# The case of the left-out paths is the list of today, and it names no action folder.
+t_mirror_tree_action_keeps_the_left_out_case_and_leaves_no_action_folder_out() {
+  setup
+  req test -f "$ACT_MT" || return 1
+  req grep -Fq '.prumo/*) printf' "$ACT_MT" \
+    && req grep -Fq 'AGENTS.md|CLAUDE.md|llms.txt) ;;' "$ACT_MT" \
+    && req grep -Fq '.github/workflows/sync-fork.yml|.github/workflows/upstream-pr.yml|.github/workflows/mirror.yml|.github/workflows/prumo.yml|.github/dependabot.yml) ;;' "$ACT_MT" \
+    && ! grep -Eq '(sync-fork|upstream-pr|prumo|mirror-tree|mirror-push)/action' "$ACT_MT"
+}
+
+t_mirror_yml_tree_step_makes_the_files_a_git_work_tree_before_tar_with_no_commit() {
+  setup
+  local b ni na nt
+  b=$(mir_runs)
+  printf '%s\n' "$b" | grep -Eq 'git .*init' || return 1
+  ni=$(printf '%s\n' "$b" | grep -En 'git .*init' | head -n 1 | cut -d: -f1)
+  na=$(printf '%s\n' "$b" | grep -En 'git .*add .*-f' | head -n 1 | cut -d: -f1)
+  nt=$(printf '%s\n' "$b" | grep -En 'tar .*-cf' | head -n 1 | cut -d: -f1)
+  req test -n "$ni" && req test -n "$na" && req test -n "$nt" \
+    && req test "$ni" -lt "$na" && req test "$na" -lt "$nt" || return 1
+  ! printf '%s\n' "$b" | grep -Eq 'git .*commit( |$)'
+}
+
+t_mirror_yml_tree_job_uploads_the_tree_with_a_pinned_upload_artifact() {
+  setup
+  req yaml_py "$ACT_MT" 'import re
+u = [s.get("uses", "") for s in d["runs"]["steps"]]
+assert any(re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", x) for x in u), u
+names = [s["with"]["name"] for s in d["runs"]["steps"] if "upload-artifact" in s.get("uses", "")]
+assert names == ["mirror-tree", "mirror-meta"], names'
+}
+
+t_mirror_yml_the_upload_artifact_steps_keep_the_files_one_day() {
+  setup
+  req yaml_py "$ACT_MT" 'n = 0
+for s in d["runs"]["steps"]:
+    if str(s.get("uses", "")).startswith("actions/upload-artifact@"):
+        n += 1
+        assert s["with"].get("retention-days") == 1, s
+assert n == 2, n'
+}
+
+t_mirror_push_action_downloads_the_list_of_dropped_paths_that_mirror_tree_uploads() {
+  setup
+  acts_exist || return 1
+  req yaml_py "$ACT_MP" 'import re
+st = [s for s in d["runs"]["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact@")]
+assert len(st) == 1 and st[0]["with"]["name"] == "mirror-meta", st
+assert re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", st[0]["uses"]), st'
+}
+
+# ----- mirror.yml v9, static -----
+
+t_mirror_yml_creates_the_release_as_a_draft_with_title_repo_and_notes_file() {
+  setup
+  local l
+  req grep -Fq -- '--draft' "$ACT_MP" || return 1
+  l=$(mir_runs | grep -E 'gh release create' || true)
+  req eq "$(printf '%s\n' "$l" | grep -c .)" 1 || return 1
+  for w in '--repo' '--draft' '--title' '--notes-file'; do
+    printf '%s\n' "$l" | grep -Fq -- "$w" || { echo "# missing $w" >&2; return 1; }
+  done
+}
+
+t_mirror_yml_checks_for_an_existing_release_with_gh_release_view() {
+  setup
+  req test -n "$(mir_runs | grep -E 'gh release view')"
+}
+
+t_mirror_yml_every_gh_call_line_sets_gh_token_for_that_call() {
+  setup
+  local lines bad
+  lines=$(mir_runs | grep -E '(^|[^A-Za-z_-])gh (api|auth|release)' || true)
+  req test -n "$lines" || return 1
+  printf '%s\n' "$lines" | grep -Eq 'gh release create' || return 1
+  printf '%s\n' "$lines" | grep -Eq 'gh release view' || return 1
+  # shellcheck disable=SC2016
+  bad=$(printf '%s\n' "$lines" | grep -Evc 'GH_TOKEN=\$MIRROR_TOKEN gh (api|auth|release)' || true)
+  req eq "$bad" 0
+}
+
+t_mirror_yml_release_notes_come_from_the_first_parent_log() {
+  setup
+  mir_runs | grep -F 'git log' | grep -Fq -- '--first-parent' \
+    && mir_runs | grep -F 'git log' | grep -Fq -- '--format=%s' \
+    && mir_runs | grep -Fq 'First release.'
+}
+
+t_check_repo_a_conforming_repo_passes_with_no_output() {
+  setup
+  repo_sample || return 1
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_a_workflow_copy_that_differs_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  echo '# local change' >>"$R/.github/workflows/mirror.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'mirror.yml' "$T/out"
+}
+
+t_check_repo_a_missing_workflow_copy_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  rm "$R/.github/workflows/sync-fork.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req grep -Fq 'sync-fork.yml' "$T/out"
+}
+
+t_check_repo_a_missing_check_yml_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  rm "$R/.github/workflows/check.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'check.yml' "$T/out"
+}
+
+t_check_repo_a_missing_dependabot_yml_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  rm "$R/.github/dependabot.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'dependabot.yml' "$T/out"
+}
+
+t_check_repo_a_dependabot_yml_that_differs_from_the_template_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  echo '# local change' >>"$R/.github/dependabot.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'dependabot.yml' "$T/out"
+}
+
+t_check_repo_callers_at_a_newer_bot_flow_tag_pass_with_no_output() {
+  setup
+  repo_sample || return 1
+  repo_tag 0.19.3
+  req grep -Fq 'rolfsimoes/gh-bot-flow/sync-fork@v0.19.3' "$R/.github/workflows/sync-fork.yml" || return 1
+  req eq "$(grep -c 'rolfsimoes/gh-bot-flow/.*@v0.19.3' "$R/.github/workflows/mirror.yml")" 2 || return 1
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_a_later_release_passes_when_the_callers_are_at_a_newer_tag_than_the_templates() {
+  setup
+  repo_sample || return 1
+  repo_first_line '# bot-flow'
+  repo_tag 0.18.1
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_callers_at_an_older_tag_than_the_templates_pass() {
+  setup
+  repo_sample || return 1
+  repo_first_line '# bot-flow'
+  repo_tag 0.17.0
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_a_first_line_other_than_bot_flow_in_a_caller_differs() {
+  setup
+  repo_sample || return 1
+  repo_first_line '# bot-flow'
+  sed -i '1s/.*/# bot-flow v0.18.0/' "$R/.github/workflows/mirror.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 \
+    && req grep -Fq 'differs from bot-flow: .github/workflows/mirror.yml' "$T/out"
+}
+
+t_check_repo_callers_that_use_two_different_tags_fail_with_one_mixed_tags_line() {
+  setup
+  repo_sample || return 1
+  repo_tag 0.20.0 prumo.yml
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'mixed bot-flow tags' "$T/out"
+}
+
+t_check_repo_two_tags_inside_one_caller_fail_with_one_mixed_tags_line() {
+  setup
+  repo_sample || return 1
+  sed -i -E "s#(rolfsimoes/gh-bot-flow/mirror-push)@v[0-9.]+#\1@v0.20.0#" "$R/.github/workflows/mirror.yml"
+  req grep -Fq 'rolfsimoes/gh-bot-flow/mirror-push@v0.20.0' "$R/.github/workflows/mirror.yml" || return 1
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'mixed bot-flow tags' "$T/out"
+}
+
+t_check_repo_a_caller_that_calls_another_action_path_differs_whatever_the_tag() {
+  setup
+  repo_sample || return 1
+  sed -i -E "s#rolfsimoes/gh-bot-flow/prumo@#rolfsimoes/gh-bot-flow/sync-fork@#" "$R/.github/workflows/prumo.yml"
+  repo_tag 0.19.3
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 \
+    && req grep -Fq 'differs from bot-flow: .github/workflows/prumo.yml' "$T/out"
+}
+
+t_check_repo_a_caller_with_a_changed_step_differs_even_at_a_newer_tag() {
+  setup
+  repo_sample || return 1
+  repo_tag 0.19.3
+  echo '# local change' >>"$R/.github/workflows/upstream-pr.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 \
+    && req grep -Fq 'differs from bot-flow: .github/workflows/upstream-pr.yml' "$T/out"
+}
+
+t_check_repo_a_dependabot_yml_with_the_old_exclusions_differs_from_the_template() {
+  setup
+  repo_sample || return 1
+  printf '    exclude-paths:\n      - .github/workflows/prumo.yml\n' >>"$R/.github/dependabot.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 \
+    && req grep -Fq 'differs from bot-flow: .github/dependabot.yml' "$T/out"
+}
+
+t_check_repo_an_agents_file_in_a_sub_folder_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  mkdir -p "$R/docs/deep"
+  echo x >"$R/docs/deep/AGENTS.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req grep -Fq 'docs/deep/AGENTS.md' "$T/out"
+}
+
+t_check_repo_a_claude_file_in_a_sub_folder_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  mkdir -p "$R/docs"
+  echo x >"$R/docs/CLAUDE.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req grep -Fq 'docs/CLAUDE.md' "$T/out"
+}
+
+t_check_repo_an_llms_file_in_a_sub_folder_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  mkdir -p "$R/pkg"
+  echo x >"$R/pkg/llms.txt"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req grep -Fq 'pkg/llms.txt' "$T/out"
+}
+
+t_check_repo_prints_one_line_per_problem() {
+  setup
+  repo_sample || return 1
+  rm "$R/.github/workflows/check.yml"
+  echo '# local change' >>"$R/.github/workflows/upstream-pr.yml"
+  mkdir -p "$R/a"
+  echo x >"$R/a/llms.txt"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 3
+}
+
+t_check_repo_skips_node_modules_and_dot_git() {
+  setup
+  repo_sample || return 1
+  mkdir -p "$R/node_modules/pkg" "$R/.git/info" "$R/web/node_modules/x"
+  echo x >"$R/node_modules/pkg/AGENTS.md"
+  echo x >"$R/web/node_modules/x/CLAUDE.md"
+  echo x >"$R/.git/info/llms.txt"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_agent_files_at_the_root_are_allowed() {
+  setup
+  repo_sample || return 1
+  echo a >"$R/AGENTS.md"
+  echo b >"$R/CLAUDE.md"
+  echo c >"$R/llms.txt"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out" || return 1
+  check_repo "$R/"
+  req eq "$RC" 0 && req test ! -s "$T/out" || return 1
+  cd "$R" && check_repo .
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_agent_files_at_the_root_do_not_hide_those_in_a_sub_folder() {
+  setup
+  repo_sample || return 1
+  echo a >"$R/AGENTS.md"
+  echo b >"$R/CLAUDE.md"
+  echo c >"$R/llms.txt"
+  echo d >"$R/src/CLAUDE.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'src/CLAUDE.md' "$T/out"
+}
+
+t_check_repo_untracked_and_ignored_files_are_not_checked() {
+  setup
+  repo_sample || return 1
+  mkdir -p "$R/.worktrees/w" "$R/.venv/lib"
+  echo x >"$R/.worktrees/w/AGENTS.md"
+  echo x >"$R/.venv/lib/llms.txt"
+  echo '.venv/' >"$R/.gitignore"
+  git -C "$R" add .gitignore
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out" || return 1
+  echo x >"$R/src/AGENTS.md"
+  git -C "$R" add src/AGENTS.md
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'src/AGENTS.md' "$T/out"
+}
+
+t_check_repo_a_directory_that_is_not_a_git_repo_exits_2_saying_so() {
+  setup
+  repo_sample || return 1
+  rm -rf "$R/.git"
+  check_repo "$R"
+  req eq "$RC" 2 && req grep -Fq 'not a git repository' "$T/out"
+}
+
+t_check_repo_a_failing_git_ls_files_exits_2() {
+  setup
+  repo_sample || return 1
+  mkdir -p "$R/src"
+  echo x >"$R/src/AGENTS.md"
+  repo_track
+  # As root, chmod does not block reading: the check then passes trivially.
+  if [ "$(id -u)" = 0 ]; then return 0; fi
+  chmod 000 "$R/.git/index"
+  check_repo "$R"
+  chmod 644 "$R/.git/index"
+  req eq "$RC" 2
+}
+
+t_check_repo_a_directory_name_starting_with_a_dash_works() {
+  setup
+  repo_sample || return 1
+  mv "$R" "$T/-x"
+  R=$T/-x
+  mkdir -p "$R/docs"
+  echo x >"$R/docs/CLAUDE.md"
+  repo_track
+  cd "$T" && check_repo -x
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'docs/CLAUDE.md' "$T/out"
+}
+
+t_check_repo_a_relative_directory_ignores_cdpath() {
+  setup
+  repo_sample || return 1
+  mkdir -p "$T/cwd" "$T/other/proj"
+  mv "$R" "$T/cwd/proj"
+  R=$T/cwd/proj
+  echo x >"$R/CLAUDE.md"
+  mkdir -p "$R/docs"
+  echo x >"$R/docs/AGENTS.md"
+  repo_track
+  cd "$T/cwd" && CDPATH=$T/other check_repo proj
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'docs/AGENTS.md' "$T/out"
+}
+
+t_check_repo_without_a_directory_or_with_two_is_a_usage_error() {
+  setup
+  repo_sample || return 1
+  check_repo
+  req eq "$RC" 2 || return 1
+  check_repo "$R" "$R"
+  req eq "$RC" 2 || return 1
+  check_repo "$T/no-such-dir"
+  req eq "$RC" 2
+}
+
+t_prumo_yml_step_without_a_prumo_folder_prints_a_notice_and_succeeds() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  prumo_run r1 ':'
+  req eq "$RC" 0 && req grep -Fq 'no .prumo: not a prumo repo' "$T/out"
+}
+
+t_prumo_yml_step_with_a_prumo_folder_and_no_check_fails_with_an_error_line() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  prumo_run r2 'mkdir .prumo'
+  req eq "$RC" 1 && req grep -Fq '::error::' "$T/out"
+}
+
+t_prumo_yml_step_with_a_check_that_is_not_executable_fails() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  prumo_run r3 'mkdir .prumo && printf "#!/bin/sh\nexit 0\n" >.prumo/check && chmod -x .prumo/check'
+  req eq "$RC" 1 && req grep -Fq '::error::' "$T/out"
+}
+
+t_prumo_yml_step_runs_the_check_and_passes_when_it_exits_0() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  prumo_run r4 'mkdir .prumo && printf "#!/bin/sh\necho ran-check\nexit 0\n" >.prumo/check && chmod +x .prumo/check'
+  req eq "$RC" 0 && req grep -Fq 'ran-check' "$T/out"
+}
+
+t_prumo_yml_step_fails_when_the_check_exits_3() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  prumo_run r5 'mkdir .prumo && printf "#!/bin/sh\nexit 3\n" >.prumo/check && chmod +x .prumo/check'
+  req test "$RC" -ne 0
+}
+
+t_prumo_yml_the_checkout_fetches_the_full_history_and_tags() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  need_pyyaml || return 1
+  req python3 -I -c 'import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+st = [s for s in d["runs"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+assert len(st) == 1, st
+assert st[0]["with"].get("fetch-depth") == 0, st[0]' "$ACT_PF"
+}
+
+# The caller computes the base sha (see its test) and hands it in; the action only passes it on.
+t_prumo_yml_the_check_step_gets_prumo_base_sha_from_an_input() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  need_pyyaml || return 1
+  req python3 -I -c 'import re, sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+st = [s for s in d["runs"]["steps"] if ".prumo/check" in str(s.get("name", ""))]
+assert len(st) == 1, st
+e = st[0].get("env") or {}
+v = str(e.get("PRUMO_BASE_SHA", ""))
+assert re.fullmatch(r"\x24\{\{ inputs\.[\w-]+ \}\}", v), v
+assert "\x24{{" not in st[0]["run"], st[0]["run"]' "$ACT_PF"
+}
+
+t_prumo_yml_no_expression_in_any_run_block() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  run_blocks "$ACT_PF" >"$T/step.sh"
+  # shellcheck disable=SC2016
+  ! grep -Fq '${{' "$T/step.sh" || { echo "# expression in run:" >&2; return 1; }
+}
+
+# ---------- prumo.yml v14: Node for a JavaScript repo ----------
+
+t_prumo_yml_has_a_language_step_with_id_language_that_reads_prumo_toml() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  need_pyyaml || return 1
+  req step_script language >"$T/lang.sh" && req grep -Fq '.prumo/prumo.toml' "$T/lang.sh" \
+    && req grep -Fq 'GITHUB_OUTPUT' "$T/lang.sh"
+}
+
+t_prumo_yml_sets_up_node_pinned_by_sha_with_lts_only_for_javascript() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  need_pyyaml || return 1
+  req grep -Eq 'uses:[[:space:]]*actions/setup-node@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+' "$ACT_PF" \
+    || return 1
+  req python3 -I -c 'import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+st = [s for s in d["runs"]["steps"] if str(s.get("uses", "")).startswith("actions/setup-node@")]
+assert len(st) == 1, st
+s = st[0]
+assert s["with"]["node-version"] == "lts/*", s
+c = str(s.get("if", ""))
+assert "steps.language.outputs.language == \x27javascript\x27" in c, c' "$ACT_PF"
+}
+
+t_prumo_yml_step_order_is_checkout_python_language_node_check() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  need_pyyaml || return 1
+  req python3 -I -c 'import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+st = d["runs"]["steps"]
+def at(f):
+    r = [i for i, s in enumerate(st) if f(s)]
+    assert len(r) == 1, r
+    return r[0]
+order = [
+    at(lambda s: str(s.get("uses", "")).startswith("actions/checkout@")),
+    at(lambda s: str(s.get("uses", "")).startswith("actions/setup-python@")),
+    at(lambda s: s.get("id") == "language"),
+    at(lambda s: str(s.get("uses", "")).startswith("actions/setup-node@")),
+    at(lambda s: ".prumo/check" in str(s.get("name", ""))),
+]
+assert order == sorted(order), order' "$ACT_PF"
+}
+
+t_prumo_yml_language_step_gives_javascript_for_a_javascript_repo() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  lang_run l1 'mkdir .prumo && printf "name = \"x\"\nlanguage = \"javascript\"\n" >.prumo/prumo.toml'
+  req eq "$RC" 0 && req eq "$LANG_OUT" javascript
+}
+
+t_prumo_yml_language_step_reads_a_value_without_spaces_around_the_equal_sign() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  lang_run l2 'mkdir .prumo && printf "language=\"javascript\"\n" >.prumo/prumo.toml'
+  req eq "$RC" 0 && req eq "$LANG_OUT" javascript
+}
+
+t_prumo_yml_language_step_gives_python_for_a_python_repo() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  lang_run l3 'mkdir .prumo && printf "language = \"python\"\n" >.prumo/prumo.toml'
+  req eq "$RC" 0 && req eq "$LANG_OUT" python
+}
+
+t_prumo_yml_language_step_gives_bash_for_a_bash_repo() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  lang_run l4 'mkdir .prumo && printf "language = \"bash\"\n" >.prumo/prumo.toml'
+  req eq "$RC" 0 && req eq "$LANG_OUT" bash
+}
+
+t_prumo_yml_language_step_gives_nothing_when_prumo_toml_has_no_language() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  lang_run l5 'mkdir .prumo && printf "name = \"x\"\n" >.prumo/prumo.toml'
+  req eq "$RC" 0 && req eq "$LANG_OUT" ""
+}
+
+t_prumo_yml_language_step_gives_nothing_without_a_prumo_folder() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  lang_run l6 ':'
+  req eq "$RC" 0 && req eq "$LANG_OUT" ""
+}
+
+t_prumo_yml_language_step_never_gives_javascript_for_an_unknown_language() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  lang_run l7 'mkdir .prumo && printf "language = \"cobol\"\n" >.prumo/prumo.toml'
+  req eq "$RC" 0 && req test "$LANG_OUT" != javascript
+}
+
+t_prumo_yml_language_step_with_a_prumo_folder_and_no_toml_succeeds_with_no_language() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  lang_run l8 'mkdir .prumo'
+  req eq "$RC" 0 && req eq "$LANG_OUT" ""
+}
+
+# ---------- prumo.yml v16: R for an R repo ----------
+
+t_prumo_yml_sets_up_r_and_its_dependencies_pinned_by_sha_only_for_r() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  need_pyyaml || return 1
+  req grep -Fq 'r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0' "$ACT_PF" \
+    || return 1
+  req grep -Fq \
+    'r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0' \
+    "$ACT_PF" || return 1
+  req python3 -I -c 'import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+steps = d["runs"]["steps"]
+sha = "f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05"
+def pick(name):
+    return [s for s in steps if str(s.get("uses", "")) == "r-lib/actions/" + name + "@" + sha]
+a = pick("setup-r")
+b = pick("setup-r-dependencies")
+assert len(a) == 1 and len(b) == 1, (a, b)
+w = b[0].get("with") or {}
+assert str(w.get("needs")) == "check", w
+assert str(w.get("extra-packages")) == "any::lintr, any::pkgload", w
+assert w.get("cache") is False, w
+want = "\x24{{ steps.language.outputs.language == \x27r\x27 }}"
+for s in (a[0], b[0]):
+    c = str(s.get("if", "")).strip()
+    assert c == want, c' "$ACT_PF"
+}
+
+t_prumo_yml_step_order_for_r_is_language_setup_r_dependencies_check_and_no_node_for_r() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  need_pyyaml || return 1
+  req python3 -I -c 'import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+st = d["runs"]["steps"]
+def at(f):
+    r = [i for i, s in enumerate(st) if f(s)]
+    assert len(r) == 1, r
+    return r[0]
+order = [
+    at(lambda s: s.get("id") == "language"),
+    at(lambda s: str(s.get("uses", "")).startswith("r-lib/actions/setup-r@")),
+    at(lambda s: str(s.get("uses", "")).startswith("r-lib/actions/setup-r-dependencies@")),
+    at(lambda s: ".prumo/check" in str(s.get("name", ""))),
+]
+assert order == sorted(order), order
+node = [s for s in st if str(s.get("uses", "")).startswith("actions/setup-node@")]
+assert len(node) == 1 and "\x27r\x27" not in str(node[0].get("if", "")), node' "$ACT_PF"
+}
+
+t_prumo_yml_language_step_gives_r_for_an_r_repo() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  lang_run l9 'mkdir .prumo && printf "language = \"r\"\n" >.prumo/prumo.toml'
+  req eq "$RC" 0 && req eq "$LANG_OUT" r
+}
+
+t_prumo_yml_language_step_never_gives_r_for_python_bash_or_javascript() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  local n=0 l
+  for l in python bash javascript; do
+    n=$((n + 1))
+    lang_run "lr$n" "mkdir .prumo && printf 'language = \"$l\"\\n' >.prumo/prumo.toml"
+    req eq "$RC" 0 && req eq "$LANG_OUT" "$l" || return 1
+  done
+}
+
+t_readme_does_not_say_the_tag_is_one_step_above_the_highest_earlier_tag() {
+  setup
+  ! grep -Fq 'exactly one step above the highest earlier tag' "$ROOT/docs/reference.md"
+}
+
+t_check_repo_a_missing_prumo_yml_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  rm "$R/.github/workflows/prumo.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'prumo.yml' "$T/out"
+}
+
+t_check_repo_a_prumo_yml_that_differs_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  echo '# local change' >>"$R/.github/workflows/prumo.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req grep -Fq 'prumo.yml' "$T/out"
+}
+
+# ---------- prumo adoption, lib.sh, mirror tree ----------
+
+# run.sh runs every prumo test file of tests/prumo, outside the t_ functions.
+# .prumo/check runs tests/run.sh directly (prumo: "an executable"), and the mirror keeps the mode.
+t_run_sh_is_executable() {
+  setup
+  req test -x "$ROOT/tests/run.sh"
+}
+
+t_run_sh_runs_every_prumo_test_file() {
+  setup
+  req test -f "$ROOT/tests/run.sh" || return 1
+  awk '/^t_[a-z0-9_]*\(\) \{/ { skip = 1 } !skip { print } /^\}/ { skip = 0 }' "$ROOT/tests/run.sh" \
+    | grep -Fq 'tests/prumo/test_*.sh' || { echo "# run.sh does not run tests/prumo/test_*.sh" >&2; return 1; }
+}
+
+t_ensure_pyyaml_installs_a_pinned_pyyaml_when_the_import_fails() {
+  setup
+  req test -f "$ROOT/tests/lib.sh" || return 1
+  pyyaml_stub
+  # shellcheck source=/dev/null
+  . "$ROOT/tests/lib.sh"
+  req ensure_pyyaml || return 1
+  req grep -Eq 'pip install.*PyYAML==[0-9]+(\.[0-9]+)+' "$T/pip.log"
+}
+
+t_ensure_pyyaml_does_not_install_when_the_import_works() {
+  setup
+  req test -f "$ROOT/tests/lib.sh" || return 1
+  pyyaml_stub
+  : >"$T/installed"
+  # shellcheck source=/dev/null
+  . "$ROOT/tests/lib.sh"
+  req ensure_pyyaml || return 1
+  req test ! -e "$T/pip.log"
+}
+
+t_ensure_pyyaml_fails_with_a_message_when_the_install_does_not_help() {
+  setup
+  req test -f "$ROOT/tests/lib.sh" || return 1
+  pyyaml_stub
+  export STUB_PIP_FAIL=1
+  # shellcheck source=/dev/null
+  . "$ROOT/tests/lib.sh"
+  local rc=0
+  ensure_pyyaml >"$T/out" 2>&1 || rc=$?
+  req test "$rc" -ne 0 && req grep -Fq PyYAML "$T/out"
+}
+
+t_mirror_case_helper_agrees_with_the_loop_of_the_mirror_tree_action() {
+  setup
+  req test -f "$ACT_MT" || return 1
+  local loop
+  # shellcheck disable=SC2016
+  loop=$(run_blocks "$ACT_MT" | awk '/^[[:space:]]*while IFS= read -r -d .. path; do/ { on = 1 } on { print } /^[[:space:]]*done <"\$list"/ { exit }' | sed 's|^\([[:space:]]*done <"\$list"\).*|\1|')
+  req test -n "$loop" || return 1
+  { tree_paths; printf '%s\n' AGENTS.md sub/AGENTS.md sub/dir/CLAUDE.md llms.txt .prumo/check \
+      .prumo/tests/test_flow.sh .github/dependabot.yml .github/workflows/mirror.yml \
+      .github/workflows/check.yml sub/.github/workflows/mirror.yml prumo/action.yml; } >"$T/paths"
+  tr '\n' '\0' <"$T/paths" >"$T/list"
+  # the loop of the action, with its list and its output here
+  bash -c 'set -u; list=$1; '"$loop"' >"$2"' _ "$T/list" "$T/action.out" || return 1
+  tr '\0' '\n' <"$T/action.out" >"$T/action.txt"
+  mirror_dropped <"$T/paths" >"$T/helper.txt"
+  req test -s "$T/helper.txt" && req cmp -s "$T/action.txt" "$T/helper.txt"
+}
+
+# The files of the release run the public suite with no failure: build the tree as mirror-tree does.
+t_the_public_suite_passes_on_a_mirror_tree() {
+  setup
+  if [ -n "${BOT_FLOW_NESTED:-}" ]; then
+    echo "# nested" >&2
+    exit 77
+  fi
+  local m=$T/mirror p
+  mkdir -p "$m"
+  tree_paths >"$T/all"
+  mirror_dropped <"$T/all" >"$T/dropped"
+  while IFS= read -r p; do
+    grep -Fxq -- "$p" "$T/dropped" && continue
+    mkdir -p "$m/$(dirname "$p")"
+    cp -p "$ROOT/$p" "$m/$p"
+  done <"$T/all"
+  git -C "$m" init -q || return 1
+  git -C "$m" add -A -f || return 1
+  local rc=0
+  (cd "$m" && BOT_FLOW_NESTED=1 bash tests/run.sh) >"$T/out" 2>&1 || rc=$?
+  grep -E '^not ok' "$T/out" >&2 || true
+  req eq "$rc" 0 && ! grep -Eq '^not ok' "$T/out"
+}
+rc=0
+main "${BASH_SOURCE[0]}" || rc=1
+bash "$ROOT/tests/extension.sh" || rc=1
+for prumo_test in "$ROOT"/tests/prumo/test_*.sh; do
+  if ! bash "$prumo_test"; then
+    echo "not ok - $prumo_test"
+    rc=1
+  fi
+done
+exit "$rc"
