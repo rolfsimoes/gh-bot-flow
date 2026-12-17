@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Open the pull request
-        uses: rolfsimoes/gh-bot-flow/upstream-pr@v0.20.0
+        uses: rolfsimoes/gh-bot-flow/upstream-pr@v0.21.0
         with:
           pr-token: ${{ secrets.UPSTREAM_PR_TOKEN }}
           repo-token: ${{ github.token }}

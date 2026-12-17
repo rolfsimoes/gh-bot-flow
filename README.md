@@ -66,10 +66,13 @@ git clone --branch dev https://github.com/my-agent/my-app.git
 From then on, the agent needs one rule: **work on `dev` and push**.
 
 ```bash
+git pull --rebase
+# ... change the code ...
 git commit -am "Fix the login page"
 git push origin dev
 ```
 
+- `git pull --rebase` takes what you accepted since the last time.
 - The first push opens a pull request in your project, and asks you to review it.
 - More pushes update the same pull request.
 - When you accept it, the agent's fork is updated and `dev` starts clean.
@@ -99,6 +102,27 @@ git push origin v1.0.0
 Your own checks run first, and a failure stops the release. If they pass, the files go to the public
 repository as one new commit, without your private history. The release waits as a draft until you
 click *Publish*.
+
+## Check that it works
+
+Something stopped, or you just want to be sure:
+
+```bash
+gh bot-flow check my-org/my-app
+```
+
+It only reads. Each problem comes with what to do:
+
+```text
+my-org/my-app, seen by my-name
+
+Agent
+  ok    the workflow files are in place
+  ok    the token is saved in my-org/my-app
+  FAIL  updating the fork: it failed on 2026-05-03
+        See why: https://github.com/my-org/my-app/actions/runs/123
+        Its token may have expired: gh bot-flow init my-org/my-app --new-token
+```
 
 ## Learn more
 

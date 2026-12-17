@@ -9,7 +9,26 @@ all="$*"
 # mine, agent: the call has the login of the user, or the token of the agent.
 mine() { [ -z "${GH_TOKEN:-}" ] || { echo "fake gh: the agent did: $all" >&2; exit 98; }; }
 agent() { case ${GH_TOKEN:-} in agent*) ;; *) echo "fake gh: not the agent: $all" >&2; exit 98 ;; esac; }
+# gives FILE: the answer is in the file, or it is a 404.
+gives() { has "$1" && cat "$FAKE/$1" || no "Not Found" 404; }
 case $all in
+  # check: only reads, always with the login of the user
+  "api repos/bob/app --jq .parent.full_name") mine; echo org/app ;;
+  "api repos/bob/app --jq [.full_name"*) mine; echo "bob/app User true true main true true" ;;
+  "api repos/bob/app --jq .permissions.admin // false") mine; gives fork-admin ;;
+  "api repos/rolfsimoes/gh-bot-flow/releases/latest --jq .tag_name") mine; gives latest ;;
+  "api repos/org/app/actions/secrets?per_page=100 "*) mine; cat "$FAKE/secrets" ;;
+  "api repos/bob/app/actions/secrets?per_page=100 "*) mine; has fork-secret && cat "$FAKE/fork-secret" || true ;;
+  "api repos/"*"/actions/workflows/"*" --jq .state") mine; f=${2##*/}; gives "state-${f%.yml}" ;;
+  "api repos/"*"/actions/workflows/"*"/runs?"*) mine
+    has offline && { echo "error connecting to api.github.com" >&2; exit 1; }
+    f=${2%/runs*}; f=${f##*/}; has "run-${f%.yml}" && cat "$FAKE/run-${f%.yml}" || true ;;
+  "api repos/org/app/pulls?state=all&"*) mine; has agent-fork && cat "$FAKE/agent-fork" || echo ;;
+  "api repos/org/app/compare/main...bob:main --jq .status") mine; gives compare-main ;;
+  "api repos/org/app/compare/main...bob:dev --jq .ahead_by") mine; gives compare-dev ;;
+  "api repos/org/app/pulls?state=open&head=bob:dev --jq "*) has pr && cat "$FAKE/pr" || echo ;;
+  "api repos/ana/app/releases?per_page=100 "*) mine; has drafts && cat "$FAKE/drafts" || echo ;;
+
   "api user --include")
     f=scopes; case ${GH_TOKEN:-} in agent*) f=agent-scopes ;; esac
     printf 'HTTP/2.0 200 OK\r\nX-Oauth-Scopes: %s\r\n\r\n{}\n' "$(cat "$FAKE/$f")" ;;
@@ -57,7 +76,6 @@ case $all in
   "api -X POST repos/bob/app/git/commits "*) agent; echo new-tree >"$FAKE/tree"; grep -o 'parents\[\]=[^ ]*' <<<"$all" >>"$FAKE/log"; echo new-commit ;;
   "api -X POST repos/bob/app/git/refs -f ref=refs/heads/dev -f sha="*) agent; a=${8#sha=}; echo "$a" >"$FAKE/dev"; log "dev=$a" ;;
   "api -X PATCH repos/bob/app/git/refs/heads/dev -f sha="*" -F force=false --silent") agent; a=${6#sha=}; echo "$a" >"$FAKE/dev"; log "dev=$a" ;;
-  "api repos/org/app/pulls?state=open&head=bob:dev "*) agent; has pr && cat "$FAKE/pr" || echo ;;
   "api -X POST repos/org/app/pulls "*) agent; echo https://github.com/org/app/pull/1 >"$FAKE/pr"; has race && no "already exists" 422; cat "$FAKE/pr"; log "pr" ;;
   "pr list "*) has pr && cat "$FAKE/pr" || echo ;;
   "pr create "*) echo https://github.com/org/app/pull/1 | tee "$FAKE/pr"; log "pr" ;;

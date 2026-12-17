@@ -139,6 +139,67 @@ t_init_does_not_force_a_fork_with_its_own_commits() { touch "$FAKE/diverged"; in
 t_init_tells_when_the_fork_takes_long() { touch "$FAKE/slow"; BOT_FLOW_WAIT=0 init; code 1 && has "still making bob/app"; }
 t_init_help() { run init --help; code 0 && has "FLAGS" && has "signed in as yourself"; }
 
+# ---------- check ----------
+
+# working: a project with the agent and the mirror, all in order.
+working() {
+  local f
+  for f in sync-fork upstream-pr mirror; do
+    cp "$ROOT/templates/workflows/$f.yml" "$FAKE/main-$f.yml"
+    echo active >"$FAKE/state-$f"
+    echo "success 2026-05-02T10:00:00Z https://github.com/run/$f" >"$FAKE/run-$f"
+  done
+  cp "$ROOT/templates/check.yml" "$FAKE/main-check.yml"
+  printf '%s\n' "FORK_SYNC_TOKEN 2026-05-01T10:00:00Z" "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"
+  echo "v$(cat "$ROOT/VERSION")" >"$FAKE/latest"
+  echo bob/app >"$FAKE/agent-fork"; echo true >"$FAKE/fork-admin"; echo triage >"$FAKE/role"
+  echo 2026-05-01T10:00:00Z >"$FAKE/fork-secret"
+  echo identical >"$FAKE/compare-main"; echo 0 >"$FAKE/compare-dev"; echo public >"$FAKE/public"
+}
+check() { run check org/app; log_is "" && code "$1" && has "$2"; }
+t_check_finds_no_problem_and_changes_nothing() {
+  working; check 0 "No problems found." && ! grep -Eq '  (FAIL|note|[?])  ' <<<"$OUT"
+}
+t_check_of_a_project_without_bot_flow_is_not_a_problem() {
+  check 0 "To set it up: gh bot-flow init org/app" && has "To set it up: gh bot-flow mirror org/app"
+}
+t_check_finds_a_missing_file() { working; rm "$FAKE/main-upstream-pr.yml"; check 1 "upstream-pr.yml is missing"; }
+t_check_finds_a_missing_token_in_the_project() {
+  working; echo "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"; check 1 "FORK_SYNC_TOKEN is missing"
+}
+t_check_finds_a_missing_token_in_the_fork() { working; rm "$FAKE/fork-secret"; check 1 "UPSTREAM_PR_TOKEN is missing"; }
+t_check_finds_a_failed_run() {
+  working; echo "failure 2026-05-03T10:00:00Z https://github.com/run/9" >"$FAKE/run-sync-fork"
+  check 1 "it failed on 2026-05-03" && has "https://github.com/run/9" && has "init org/app --new-token" &&
+    has "1 problem found."
+}
+t_check_does_not_blame_a_token_replaced_after_the_failure() {
+  working; echo "failure 2026-04-03T10:00:00Z https://github.com/run/9" >"$FAKE/run-sync-fork"
+  check 0 "before the token was replaced"
+}
+t_check_finds_a_disabled_workflow() { working; echo disabled_manually >"$FAKE/state-upstream-pr"; check 1 "upstream-pr.yml is disabled in bob/app"; }
+t_check_finds_a_fork_that_is_behind() { working; echo behind >"$FAKE/compare-main"; check 1 "is behind org/app"; }
+t_check_finds_a_fork_with_its_own_commits() { working; echo diverged >"$FAKE/compare-main"; check 1 "commits of its own"; }
+t_check_finds_a_fork_without_dev() { working; rm "$FAKE/compare-dev"; check 1 "no branch dev"; }
+t_check_notes_an_agent_that_can_write() { working; echo write >"$FAKE/role"; check 0 "bob can write to org/app"; }
+t_check_shows_what_waits_for_the_user() {
+  working; echo https://github.com/org/app/pull/3 >"$FAKE/pr"; echo 1 >"$FAKE/compare-dev"; echo v1.2.0 >"$FAKE/drafts"
+  check 0 "waits for you: https://github.com/org/app/pull/3" && has "a draft waits for you: v1.2.0"
+}
+t_check_notes_work_without_a_pull_request() { working; echo 2 >"$FAKE/compare-dev"; check 0 "no open pull request"; }
+t_check_notes_an_old_version() { working; echo v99.0.0 >"$FAKE/latest"; check 0 "not on the latest bot-flow, v99.0.0: sync-fork.yml"; }
+t_check_finds_a_check_file_the_mirror_cannot_call() { working; echo "on: push" >"$FAKE/main-check.yml"; check 1 "cannot be called by the mirror"; }
+t_check_finds_a_missing_public_repository() { working; rm "$FAKE/public"; check 1 "ana/app does not exist"; }
+t_check_says_what_the_account_cannot_see() {
+  working; echo "org/app Organization false false main true true" >"$FAKE/info"; rm "$FAKE/fork-admin"
+  check 0 "only an administrator can see" && has "the fork bob/app: ana cannot see it" && has "Lines with ?"
+}
+t_check_of_the_fork_goes_to_the_project() { working; run check bob/app; code 0 && has "org/app, seen by ana"; }
+t_check_does_not_take_a_network_failure_for_a_problem() {
+  working; touch "$FAKE/offline"; check 1 "could not read" && ! grep -q "FAIL" <<<"$OUT"
+}
+t_check_help() { run check --help; code 0 && has "only reads"; }
+
 for t in $(declare -F | awk '$3 ~ /^t_/ { print $3 }'); do
   count=$((count + 1)); setup
   if "$t"; then echo "ok $count - ${t#t_}"; else echo "not ok $count - ${t#t_}"; failed=$((failed + 1)); fi

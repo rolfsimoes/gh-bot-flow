@@ -16,6 +16,7 @@ USAGE
 COMMANDS
   init     Let an agent work on a project, from its own GitHub account
   mirror   Publish the releases of a private repository in a public one
+  check    Tell if all of it works, and what to do if not
 
 Without OWNER/REPO, the command uses the repository of the current folder.
 TEXT
@@ -61,6 +62,20 @@ FLAGS
 TEXT
 }
 
+check_usage() {
+  cat <<'TEXT'
+Tell if bot-flow works in a project, and what to do if not.
+
+It only reads. It works signed in as yourself or as the agent, and each account sees a part. It ends
+with 1 when it finds a problem.
+
+GitHub does not tell when a saved token expires. So check looks at the last time each part ran.
+
+USAGE
+  gh bot-flow check [OWNER/REPO]
+TEXT
+}
+
 say() { printf '%s\n' "$*"; }
 ok() { printf '  ok  %s\n' "$*"; }
 # die LINE...: each argument is one line; the command ends.
@@ -85,6 +100,14 @@ has_file() {
   if out=$(gh api "repos/$REPO/contents/$1?ref=${2:-$DEFAULT}" --jq .sha 2>&1); then return 0; fi
   case $out in *"HTTP 404"*) return 1 ;; esac
   die "could not read $1 of $REPO." "$out"
+}
+
+# callable_check: check.yml of the repository accepts the call of the mirror.
+callable_check() {
+  local text
+  text=$(gh api "repos/$REPO/contents/.github/workflows/check.yml?ref=$DEFAULT" \
+    -H 'Accept: application/vnd.github.raw') || die "could not read check.yml of $REPO."
+  grep -q workflow_call <<<"$text" && grep -Eq '^ +tree:' <<<"$text" && grep -Eq '^ +tag:' <<<"$text"
 }
 
 # put_file PATH FILE: adds the file to the branch, or replaces it there.
@@ -147,9 +170,10 @@ ask_token() {
 }
 
 # read_project COMMAND WHY [ARG...]: reads the arguments, then the project. Sets REPO, ME, DEFAULT,
-# PRIVATE, FORKING, YES and NEW_TOKEN. WHY tells why the project must be in an organization.
+# PRIVATE, FORKING, ADMIN, YES and NEW_TOKEN. WHY tells why the project must be in an organization.
+# check only reads: it needs no administrator, and from a fork it goes to the project.
 read_project() {
-  local command=$1 why=$2 info type fork admin
+  local command=$1 why=$2 info type fork
   shift 2
   REPO='' YES=0 NEW_TOKEN=0
   while [ $# -gt 0 ]; do
@@ -172,17 +196,22 @@ read_project() {
     --jq '[.full_name, .owner.type, .fork, .permissions.admin, .default_branch,
       .private, .allow_forking] | map(tostring) | join(" ")' 2>/dev/null) ||
     die "cannot read $REPO as $ME."
-  read -r REPO type fork admin DEFAULT PRIVATE FORKING <<<"$info"
+  read -r REPO type fork ADMIN DEFAULT PRIVATE FORKING <<<"$info"
+  if [ "$command $fork" = "check true" ]; then
+    info=$(gh api "repos/$REPO" --jq .parent.full_name) || die "cannot read $REPO as $ME."
+    read_project check "$why" "$info"
+    return 0
+  fi
   [ "$type" = Organization ] || die "$REPO is not in an organization." \
     "$why" \
     "An organization is free: https://github.com/account/organizations/new"
   [ "$fork" = false ] || die "$REPO is a fork. Use the original repository."
-  [ "$admin" = true ] || die "$ME is not an administrator of $REPO." \
+  [ "$command" = check ] || [ "$ADMIN" = true ] || die "$ME is not an administrator of $REPO." \
     "If you have another account in gh, change to it: gh auth switch"
 }
 
 mirror() {
-  local email visibility scopes secrets base text pr
+  local email visibility scopes secrets base pr
   local create=0 need_token=1 need_mirror=1 need_check=1
   # Look at everything first; change only after the yes.
   read_project mirror \
@@ -208,10 +237,7 @@ mirror() {
   if has_file .github/workflows/mirror.yml; then need_mirror=0; fi
   if has_file .github/workflows/check.yml; then
     need_check=0
-    text=$(gh api "repos/$REPO/contents/.github/workflows/check.yml?ref=$DEFAULT" \
-      -H 'Accept: application/vnd.github.raw') || die "could not read check.yml of $REPO."
-    if ! grep -q workflow_call <<<"$text" || ! grep -Eq '^ +tree:' <<<"$text" ||
-      ! grep -Eq '^ +tag:' <<<"$text"; then
+    if ! callable_check; then
       die "check.yml of $REPO cannot be called by the mirror." \
         "It needs the trigger workflow_call, with the inputs tree and tag." \
         "See an example: https://github.com/$SOURCE/blob/main/.github/workflows/check.yml"
@@ -486,7 +512,218 @@ init() {
   fi
 }
 
+# The lines of check. A problem counts, a note does not.
+good() { printf '  ok    %s\n' "$1"; }
+more() { [ $# -eq 0 ] || printf '        %s\n' "$@"; }
+bad() { PROBLEMS=$((PROBLEMS + 1)); printf '  FAIL  %s\n' "$1"; shift; more "$@"; }
+note() { printf '  note  %s\n' "$1"; shift; more "$@"; }
+unseen() { UNSEEN=$((UNSEEN + 1)); printf '  ?     %s\n' "$1"; shift; more "$@"; }
+
+# look PATH JQ: puts the answer in GOT. Fails when GitHub hides it or it does not exist. Another
+# failure, for example of the network, ends the command, so it is never taken for a problem.
+look() {
+  if GOT=$(gh api "$1" --jq "$2" 2>&1); then return 0; fi
+  case $GOT in *"HTTP 404"* | *"HTTP 403"*) GOT=''; return 1 ;; esac
+  die "could not read $1." "$GOT"
+}
+
+# check_run REPO FILE BRANCH SAVED WHAT FIX: the last finished run of a workflow. An empty BRANCH is
+# any. SAVED is when its token was saved, or nothing: a failure from before that is old.
+check_run() {
+  local path="repos/$1/actions/workflows/$2" state result when url
+  if ! look "$path" .state; then unseen "$2 of $1: $ME cannot see it"; return 0; fi
+  state=$GOT
+  if [ "$state" != active ]; then
+    bad "$2 is disabled in $1" "Enable it: https://github.com/$1/actions/workflows/$2"
+    return 0
+  fi
+  look "$path/runs?status=completed&per_page=1${3:+&branch=$3}" \
+    '.workflow_runs[0] // empty | [.conclusion, .run_started_at, .html_url] | join(" ")' || GOT=''
+  if [ -z "$GOT" ]; then note "$5: it has not run yet"; return 0; fi
+  read -r result when url <<<"$GOT"
+  if [ "$result" = success ]; then
+    good "$5: it last worked on ${when%%T*}"
+  elif [ -n "$4" ] && [[ $4 > $when ]]; then
+    note "$5: it failed on ${when%%T*}, before the token was replaced" "The next run tells if it works."
+  else
+    bad "$5: it failed on ${when%%T*}" "See why: $url" "$6"
+  fi
+}
+
+# check_version: the workflow files call the latest bot-flow.
+check_version() {
+  local file latest old='' calls=0
+  look "repos/$SOURCE/releases/latest" .tag_name || return 0
+  latest=$GOT
+  for file in "$@"; do
+    GOT=$(gh api "repos/$REPO/contents/.github/workflows/$file?ref=$DEFAULT" \
+      -H 'Accept: application/vnd.github.raw') || die "could not read $file of $REPO."
+    GOT=$(grep -Eo 'rolfsimoes/(gh-)?bot-flow/[a-z-]+@[^ ]+' <<<"$GOT") || continue
+    calls=1
+    if grep -Eqv "^$SOURCE/[a-z-]+@$latest\$" <<<"$GOT"; then old="$old $file"; fi
+  done
+  [ "$calls" = 1 ] || return 0
+  say
+  say "Version"
+  if [ -z "$old" ]; then good "on the latest bot-flow, $latest"; return 0; fi
+  note "not on the latest bot-flow, $latest:$old" \
+    "Dependabot can update it: https://github.com/$SOURCE/blob/main/docs/reference.md#updates"
+}
+
+# saved NAME: when the secret was saved, from SECRETS, or nothing.
+saved() { sed -n "s/^$1 //p" <<<"$SECRETS"; }
+
+# The agent is who opened the last pull request from the branch dev of a fork, and has a role here.
+check_agent() {
+  local token='' fork status ahead open fix="Its token may have expired: gh bot-flow init $REPO --new-token"
+  say
+  say "Agent"
+  if [ "$HAS_SYNC$HAS_PR" = 00 ]; then
+    note "not set up" "To set it up: gh bot-flow init $REPO"
+    return 0
+  fi
+  if [ "$HAS_SYNC$HAS_PR" = 11 ]; then
+    good "the workflow files are in place"
+  else
+    bad "sync-fork.yml or upstream-pr.yml is missing" "Run: gh bot-flow init $REPO"
+  fi
+  if [ "$ADMIN" = true ]; then
+    token=$(saved FORK_SYNC_TOKEN)
+    if [ -n "$token" ]; then
+      good "the token is saved in $REPO"
+    else
+      bad "the secret FORK_SYNC_TOKEN is missing in $REPO" "Run: gh bot-flow init $REPO --new-token"
+    fi
+  else
+    unseen "the token in $REPO: only an administrator can see if it is there"
+  fi
+  [ "$HAS_SYNC" = 0 ] || check_run "$REPO" sync-fork.yml "$DEFAULT" "$token" "updating the fork" "$fix"
+
+  look "repos/$REPO/pulls?state=all&sort=created&direction=desc&per_page=100" '[.[]
+    | select(.head.ref == "dev" and (.head.repo.fork // false))
+    | select(.author_association | IN("COLLABORATOR", "MEMBER", "OWNER"))][0].head.repo.full_name // ""' ||
+    GOT=''
+  fork=$GOT
+  if [ -z "$fork" ]; then
+    unseen "the fork: no pull request came from the branch dev of a fork"
+    return 0
+  fi
+  AGENT=${fork%%/*}
+  if [ "$ADMIN" = true ] && look "repos/$REPO/collaborators/$AGENT/permission" .role_name; then
+    case $GOT in
+      triage) good "$AGENT can read $REPO, and not write" ;;
+      read | none) bad "$AGENT does not have the Triage role (role: $GOT)" "Run: gh bot-flow init $REPO --new-token" ;;
+      *) note "$AGENT can write to $REPO (role: $GOT)" "Choose Triage: https://github.com/$REPO/settings/access" ;;
+    esac
+  fi
+  if ! look "repos/$fork" '.permissions.admin // false'; then
+    unseen "the fork $fork: $ME cannot see it" "Run this also signed in as $AGENT."
+    return 0
+  fi
+  token=''
+  if [ "$GOT" = true ]; then
+    look "repos/$fork/actions/secrets?per_page=100" \
+      '.secrets[] | select(.name == "UPSTREAM_PR_TOKEN") | .updated_at' || GOT=''
+    token=$GOT
+    if [ -n "$token" ]; then
+      good "the token is saved in $fork"
+    else
+      bad "the secret UPSTREAM_PR_TOKEN is missing in $fork" "Run: gh bot-flow init $REPO --new-token"
+    fi
+  else
+    unseen "the token in $fork: only $AGENT can see if it is there"
+  fi
+  check_run "$fork" upstream-pr.yml dev "$token" "opening pull requests" "$fix"
+
+  if look "repos/$REPO/compare/$DEFAULT...$AGENT:$DEFAULT" .status; then
+    status=$GOT
+    case $status in
+      identical) good "$DEFAULT of the fork is up to date" ;;
+      behind) bad "$DEFAULT of the fork is behind $REPO" "$fix" ;;
+      *) bad "$DEFAULT of the fork has commits of its own" "Move them to dev: $DEFAULT only follows $REPO." ;;
+    esac
+  fi
+  if ! look "repos/$REPO/compare/$DEFAULT...$AGENT:dev" .ahead_by; then
+    bad "the fork has no branch dev" "Run: gh bot-flow init $REPO --new-token"
+    return 0
+  fi
+  ahead=$GOT
+  look "repos/$REPO/pulls?state=open&head=$AGENT:dev" '.[0].html_url // ""' || GOT=''
+  open=$GOT
+  if [ -n "$open" ]; then
+    note "a pull request waits for you: $open"
+  elif [ "$ahead" != 0 ]; then
+    note "dev has work and no open pull request" "The next push to dev opens one."
+  fi
+}
+
+check_mirror() {
+  local token='' public drafts
+  say
+  say "Mirror"
+  if [ "$HAS_MIRROR" = 0 ] || { [ "$ADMIN" = true ] && [ -z "$(saved MIRROR_TOKEN)" ]; }; then
+    note "not set up" "To set it up: gh bot-flow mirror $REPO"
+    return 0
+  fi
+  if [ "$HAS_CHECK" = 0 ]; then
+    bad "check.yml is missing, and the mirror needs it" "Run: gh bot-flow mirror $REPO"
+  elif callable_check; then
+    good "the workflow files are in place"
+  else
+    bad "check.yml cannot be called by the mirror" \
+      "It needs the trigger workflow_call, with the inputs tree and tag."
+  fi
+  if [ "$ADMIN" = true ]; then
+    token=$(saved MIRROR_TOKEN)
+    good "the token is saved in $REPO"
+  else
+    unseen "the token in $REPO: only an administrator can see if it is there"
+  fi
+  check_run "$REPO" mirror.yml '' "$token" "publishing a release" \
+    "If the token expired: gh bot-flow mirror $REPO --new-token"
+  [ "$ADMIN" = true ] || return 0
+  public=$ME/${REPO#*/}
+  if ! look "repos/$public" .visibility; then
+    bad "$public does not exist" "Run: gh bot-flow mirror $REPO --new-token"
+  elif [ "$GOT" != public ]; then
+    bad "$public is $GOT, not public" "Change it: https://github.com/$public/settings"
+  else
+    good "$public is public"
+    look "repos/$public/releases?per_page=100" '[.[] | select(.draft) | .tag_name] | join(" ")' || GOT=''
+    drafts=$GOT
+    [ -z "$drafts" ] || note "a draft waits for you: $drafts" "Publish it: https://github.com/$public/releases"
+  fi
+}
+
+# check changes nothing. It ends with 1 when there is a problem.
+check() {
+  local files=() file
+  PROBLEMS=0 UNSEEN=0 SECRETS='' HAS_SYNC=0 HAS_PR=0 HAS_MIRROR=0 HAS_CHECK=0
+  read_project check "bot-flow works only in an organization." "$@"
+  if has_file .github/workflows/sync-fork.yml; then HAS_SYNC=1; files+=(sync-fork.yml); fi
+  if has_file .github/workflows/upstream-pr.yml; then HAS_PR=1; files+=(upstream-pr.yml); fi
+  if has_file .github/workflows/mirror.yml; then HAS_MIRROR=1; files+=(mirror.yml); fi
+  if has_file .github/workflows/check.yml; then HAS_CHECK=1; fi
+  if [ "$ADMIN" = true ]; then
+    SECRETS=$(gh api "repos/$REPO/actions/secrets?per_page=100" \
+      --jq '.secrets[] | .name + " " + .updated_at') || die "could not read the secrets of $REPO."
+  fi
+
+  say "$REPO, seen by $ME"
+  check_agent
+  check_mirror
+  if [ ${#files[@]} -gt 0 ]; then check_version "${files[@]}"; fi
+  say
+  [ "$UNSEEN" = 0 ] || say "Lines with ? could not be checked with this account."
+  case $PROBLEMS in
+    0) say "No problems found." ;;
+    1) say "1 problem found."; exit 1 ;;
+    *) say "$PROBLEMS problems found."; exit 1 ;;
+  esac
+}
+
 case ${1:-} in
+  check) shift; check "$@" ;;
   init) shift; init "$@" ;;
   mirror) shift; mirror "$@" ;;
   '' | -h | --help | help) usage ;;

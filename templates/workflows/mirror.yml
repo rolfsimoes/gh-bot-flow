@@ -70,7 +70,7 @@ jobs:
     steps:
       - name: Build and upload the tree of the release
         id: tree
-        uses: rolfsimoes/gh-bot-flow/mirror-tree@v0.20.0
+        uses: rolfsimoes/gh-bot-flow/mirror-tree@v0.21.0
         with:
           mirror-token: ${{ secrets.MIRROR_TOKEN }}
           ref-name: ${{ github.ref_name }}
@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Push to the mirror
-        uses: rolfsimoes/gh-bot-flow/mirror-push@v0.20.0
+        uses: rolfsimoes/gh-bot-flow/mirror-push@v0.21.0
         with:
           mirror-token: ${{ secrets.MIRROR_TOKEN }}
           ref-name: ${{ github.ref_name }}

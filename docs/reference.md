@@ -169,7 +169,7 @@ on:
 The workflow files call bot-flow by version:
 
 ```yaml
-uses: rolfsimoes/gh-bot-flow/sync-fork@v0.20.0
+uses: rolfsimoes/gh-bot-flow/sync-fork@v0.21.0
 ```
 
 Dependabot can open a pull request for each new version. Add `.github/dependabot.yml`:
@@ -184,6 +184,27 @@ updates:
 ```
 
 ## When something fails
+
+Start here:
+
+```bash
+gh bot-flow check my-org/my-app
+```
+
+| Line | Meaning |
+|---|---|
+| `ok` | It works |
+| `FAIL` | A problem, with what to do |
+| `note` | Good to know, for example a pull request that waits for you |
+| `?` | Your account cannot see it |
+
+The agent's account sees the fork, and yours sees the project. If there is a `?`, run `check` with the
+other account too. GitHub does not tell when a saved token expires, so `check` looks at the last time each
+part ran.
+
+In a script, `check` ends with 1 when there is a problem.
+
+Other cases:
 
 | What you see | What to do |
 |---|---|

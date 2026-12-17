@@ -64,12 +64,11 @@ the flow is on.
 ## The agent's daily work
 
 When you accept a pull request, `dev` is moved to the new state of your project. So, before new work,
-the agent takes the updated `dev`. This drops local commits that were not pushed:
+the agent takes the updated `dev`. Commits that were not pushed are kept:
 
 ```bash
-git fetch origin
 git switch dev
-git reset --hard origin/dev
+git pull --rebase
 ```
 
 Then it works, commits and pushes `dev`.
