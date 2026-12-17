@@ -11,6 +11,13 @@ description: Pushes one release commit to the public mirror and makes a draft re
 # notes are the titles of the first-parent commits since the previous tag,
 # without the (#N) and (+N more) marks; the first release has the notes
 # "First release.".
+#
+# Contributions: a pull request of the mirror that `gh bot-flow import` brought
+# here, and that was merged since the previous tag, becomes one more parent of
+# the release commit. So GitHub marks it as merged. Only the commit that was
+# brought is linked, never a later push. This reads the pull requests of this
+# repository with repo-token (pull-requests: read); without it, the release goes
+# on, unlinked.
 
 inputs:
   mirror-token:
@@ -33,6 +40,10 @@ inputs:
     required: true
   previous:
     description: The previous release tag, from mirror-tree. Empty for the first release.
+    required: false
+    default: ''
+  repo-token:
+    description: The token of this repository, to link contributions. Empty means no links.
     required: false
     default: ''
 
@@ -61,6 +72,7 @@ runs:
         REPO_NAME: ${{ inputs.repo-name }}
         CHECKED_TREE: ${{ inputs.checked-tree }}
         PREVIOUS: ${{ inputs.previous }}
+        REPO_TOKEN: ${{ inputs.repo-token }}
       run: |
         set -euo pipefail
         # The same tree as the tree job, from its list of dropped paths.
@@ -124,6 +136,7 @@ runs:
             git log --first-parent --format=%s "refs/tags/$PREVIOUS..$SHA" |
               sed -E 's/ \(#[0-9]+\)$//; s/ \(\+[0-9]+ more\)$//; s/^/- /' >"$notes"
           fi
+          [ ${#thanks[@]} -eq 0 ] || printf '\n%s\n' "${thanks[@]}" >>"$notes"
           if GH_TOKEN=$MIRROR_TOKEN gh release view "$REF_NAME" --repo "$owner/$REPO_NAME" >/dev/null 2>&1; then
             echo "Release $REF_NAME of $owner/$REPO_NAME exists."
             return 0
@@ -134,6 +147,40 @@ runs:
           fi
           echo "Created the draft release $REF_NAME in $owner/$REPO_NAME."
         }
+
+        # contributions: prints "NUMBER SHA LOGIN" of each contribution merged in this release. The
+        # line "Contribution:" is in the commits of its pull request here.
+        contributions() {
+          local merged number commit line mark
+          [ -n "$REPO_TOKEN" ] || return 0
+          merged=$(GH_TOKEN=$REPO_TOKEN gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=closed&per_page=100" \
+            --jq '.[] | select(.merged_at != null and .head.user.login == .base.user.login)
+              | select(.head.ref | test("^contribution-[0-9]+$")) | "\(.number) \(.merge_commit_sha)"') || return 1
+          mark="^Contribution: $owner/$REPO_NAME#([0-9]+) ([0-9a-f]{40}) by ([A-Za-z0-9-]+)(\[bot\])?$"
+          while read -r number commit; do
+            [ -n "$number" ] || continue
+            git merge-base --is-ancestor "$commit" "$SHA" 2>/dev/null || continue
+            if [ -n "$PREVIOUS" ] && git merge-base --is-ancestor "$commit" "refs/tags/$PREVIOUS"; then continue; fi
+            line=$(GH_TOKEN=$REPO_TOKEN gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/commits?per_page=100" \
+              --jq '.[].commit.message' | grep -E "$mark" | tail -n 1) || continue
+            [[ $line =~ $mark ]] && echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
+          done <<<"$merged"
+          return 0
+        }
+        links=() thanks=()
+        if found=$(contributions); then
+          while read -r number commit login; do
+            [ -n "$number" ] || continue
+            if ! GH_TOKEN=$MIRROR_TOKEN git fetch --no-tags "$url" "$commit"; then
+              echo "::warning::Could not read the contribution #$number; it is not linked."
+              continue
+            fi
+            links+=("$commit")
+            thanks+=("Thanks to @$login for #$number.")
+          done <<<"$found"
+        else
+          echo "::warning::Cannot read the pull requests of $GITHUB_REPOSITORY, so contributions are not linked. The workflow needs the permission pull-requests: read."
+        fi
 
         for try in 1 2 3; do
           if ! remote=$(GH_TOKEN=$MIRROR_TOKEN git ls-remote "$url"); then
@@ -156,6 +203,9 @@ runs:
           if has_ref "$remote" "$head_ref"; then
             GH_TOKEN=$MIRROR_TOKEN git fetch --no-tags "$url" "+$head_ref:refs/mirror/heads/$branch" || { echo "::error::Could not read $branch of $owner/$REPO_NAME."; exit 1; }
             parent=(-p "$(git rev-parse "refs/mirror/heads/$branch^{commit}")")
+            for commit in "${links[@]}"; do
+              git merge-base --is-ancestor "$commit" "${parent[1]}" || parent+=(-p "$commit")
+            done
           fi
           new=$(git commit-tree "$tree" "${parent[@]}" -m "Release $REF_NAME")
           if GH_TOKEN=$MIRROR_TOKEN git push --atomic "$url" "$new:refs/heads/$branch" "$new:refs/tags/$REF_NAME"; then

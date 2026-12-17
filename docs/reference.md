@@ -141,6 +141,32 @@ A tag must follow these rules:
 - It is not lower than an earlier one.
 - Push one tag at a time. GitHub ignores a push of more than three.
 
+## Contributions
+
+Someone opens the pull request 12 in the public repository:
+
+| Step | Who | What |
+|---|---|---|
+| 1 | you | `gh bot-flow import 12 -R my-org/my-app` |
+| 2 | the command | opens a pull request in your project, from the branch `contribution-12` |
+| 3 | you | review it and accept it there |
+| 4 | you | push the next version tag, and publish the draft |
+| 5 | the mirror | marks the pull request 12 as *Merged* |
+
+- The number can also be `'#12'`, in quotes, or the link of the pull request.
+- Give the private repository with `-R`, or run it in its clone. In a clone of the public one, it asks for the private one.
+- Leave the public pull request open until then.
+- If the author pushes more commits, run `import` again. It adds only what is new.
+- Only what you brought is published. A later push stays out until you bring it.
+- The author's commits stay in the public history.
+
+Read the change before you bring it: its code runs in your checks, inside the private project. `import`
+refuses a pull request that changes files in `.github/`, because a workflow could read your secrets.
+
+**From a version before 0.22.0?** Replace `mirror.yml` with the
+[new one](../templates/workflows/mirror.yml), once. It has two more lines: the permission to read pull
+requests, and the token that uses it. Without them the release works, but the pull request stays open.
+
 ## Your checks
 
 Put your own checks in the last step of `check.yml`:
@@ -169,7 +195,7 @@ on:
 The workflow files call bot-flow by version:
 
 ```yaml
-uses: rolfsimoes/gh-bot-flow/sync-fork@v0.21.0
+uses: rolfsimoes/gh-bot-flow/sync-fork@v0.22.0
 ```
 
 Dependabot can open a pull request for each new version. Add `.github/dependabot.yml`:

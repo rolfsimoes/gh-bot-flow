@@ -23,11 +23,18 @@ case $all in
   "api repos/"*"/actions/workflows/"*"/runs?"*) mine
     has offline && { echo "error connecting to api.github.com" >&2; exit 1; }
     f=${2%/runs*}; f=${f##*/}; has "run-${f%.yml}" && cat "$FAKE/run-${f%.yml}" || true ;;
-  "api repos/org/app/pulls?state=all&"*) mine; has agent-fork && cat "$FAKE/agent-fork" || echo ;;
+  "api repos/org/app/pulls?state=all&sort=created&"*) mine; has agent-fork && cat "$FAKE/agent-fork" || echo ;;
   "api repos/org/app/compare/main...bob:main --jq .status") mine; gives compare-main ;;
   "api repos/org/app/compare/main...bob:dev --jq .ahead_by") mine; gives compare-dev ;;
   "api repos/org/app/pulls?state=open&head=bob:dev --jq "*) has pr && cat "$FAKE/pr" || echo ;;
   "api repos/ana/app/releases?per_page=100 "*) mine; has drafts && cat "$FAKE/drafts" || echo ;;
+
+  # import: the git side is real, with local repositories
+  "api repos/ana/app/pulls/7 --jq "*) mine; gives public-pr ;;
+  "api --paginate repos/ana/app/pulls/7/files?"*) mine; cat "$FAKE/public-files" ;;
+  "api repos/org/app/pulls?state=all&head=org:contribution-7 "*) mine; has org-pr && cat "$FAKE/org-pr" || true ;;
+  "api repos/org/app/git/matching-refs/heads/contribution-7 "*) mine
+    git -C "$FAKE/org.git" for-each-ref --format='%(refname)' refs/heads/contribution-7 ;;
 
   "api user --include")
     f=scopes; case ${GH_TOKEN:-} in agent*) f=agent-scopes ;; esac
@@ -40,6 +47,7 @@ case $all in
   "api -X POST repos/ana/app/git/refs "*)
     case $GH_TOKEN in weak*) no "Resource not accessible" 403 ;; *) no "$(cat "$FAKE/refs")" "$(cat "$FAKE/refs")" ;; esac ;;
   "api repos/org/app --jq "*) cat "$FAKE/info" ;;
+  "api repos/ana/app --jq [.full_name"*) echo "ana/app User false true main false true" ;;
   "api repos/ana/app --jq "*) has public && cat "$FAKE/public" || no "Not Found" 404 ;;
   "api repos/ana/app/commits?per_page=1 "*) has files || no "Git Repository is empty." 409 ;;
   "api repos/org/app/contents/"*)
@@ -51,7 +59,7 @@ case $all in
     log "put $f $(grep -o 'sha=[^ ]*' <<<"$all" || true)" ;;
   "secret list "*) cat "$FAKE/secrets" ;;
   "secret set MIRROR_TOKEN --repo org/app") cat >"$FAKE/saved"; echo MIRROR_TOKEN >>"$FAKE/secrets"; log "secret" ;;
-  "repo view "*) echo org/app ;;
+  "repo view "*) has folder && cat "$FAKE/folder" || echo org/app ;;
   "repo create ana/app --public") echo public >"$FAKE/public"; log "create" ;;
   "api repos/org/app/git/ref/heads/bot-flow-mirror --silent") has branch || no "Not Found" 404 ;;
   "api repos/org/app/git/ref/heads/main --jq .object.sha") echo abc ;;

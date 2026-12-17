@@ -54,6 +54,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: mirror-${{ github.ref }}
@@ -70,7 +71,7 @@ jobs:
     steps:
       - name: Build and upload the tree of the release
         id: tree
-        uses: rolfsimoes/gh-bot-flow/mirror-tree@v0.21.0
+        uses: rolfsimoes/gh-bot-flow/mirror-tree@v0.22.0
         with:
           mirror-token: ${{ secrets.MIRROR_TOKEN }}
           ref-name: ${{ github.ref_name }}
@@ -91,12 +92,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Push to the mirror
-        uses: rolfsimoes/gh-bot-flow/mirror-push@v0.21.0
+        uses: rolfsimoes/gh-bot-flow/mirror-push@v0.22.0
         with:
           mirror-token: ${{ secrets.MIRROR_TOKEN }}
           ref-name: ${{ github.ref_name }}
           sha: ${{ github.sha }}
           default-branch: ${{ github.event.repository.default_branch }}
           repo-name: ${{ github.event.repository.name }}
+          repo-token: ${{ github.token }}
           checked-tree: ${{ needs.tree.outputs.tree }}
           previous: ${{ needs.tree.outputs.previous }}

@@ -11,11 +11,13 @@ usage() {
 Set up bot-flow in a GitHub repository.
 
 USAGE
-  gh bot-flow <command> [OWNER/REPO] [--yes] [--new-token]
+  gh bot-flow <command> [OWNER/REPO] [-y] [--new-token]
+  gh bot-flow import NUMBER [-R OWNER/REPO] [-y]
 
 COMMANDS
   init     Let an agent work on a project, from its own GitHub account
   mirror   Publish the releases of a private repository in a public one
+  import   Bring a pull request of the public repository into the private one
   check    Tell if all of it works, and what to do if not
 
 Without OWNER/REPO, the command uses the repository of the current folder.
@@ -36,7 +38,7 @@ USAGE
   gh bot-flow mirror [OWNER/REPO] [flags]
 
 FLAGS
-  --yes         Do not ask before the changes
+  -y, --yes     Do not ask before the changes
   --new-token   Replace the saved token, for example when it expires
 TEXT
 }
@@ -57,8 +59,28 @@ USAGE
   gh bot-flow init [OWNER/REPO] [flags]
 
 FLAGS
-  --yes         Do not ask before the changes
+  -y, --yes     Do not ask before the changes
   --new-token   Replace the saved token
+TEXT
+}
+
+import_usage() {
+  cat <<'TEXT'
+Bring a pull request of the public repository into the private one.
+
+It opens a pull request in your project, with the name of the author in the commit. You review it and
+accept it there. The next release marks the public one as merged.
+
+A pull request that changes files in .github/ is refused: a workflow could read your secrets.
+
+USAGE
+  gh bot-flow import NUMBER [-R OWNER/REPO] [flags]
+
+NUMBER is that of the public pull request: 12, '#12' or its link.
+
+FLAGS
+  -R, --repo OWNER/REPO   The private repository; without it, that of the current folder
+  -y, --yes               Do not ask before the changes
 TEXT
 }
 
@@ -178,7 +200,7 @@ read_project() {
   REPO='' YES=0 NEW_TOKEN=0
   while [ $# -gt 0 ]; do
     case $1 in
-      --yes) YES=1 ;;
+      -y | --yes) YES=1 ;;
       --new-token) NEW_TOKEN=1 ;;
       -h | --help) "${command}_usage"; exit 0 ;;
       -*) die "unknown flag $1." "See: gh bot-flow $command --help" ;;
@@ -201,6 +223,9 @@ read_project() {
     info=$(gh api "repos/$REPO" --jq .parent.full_name) || die "cannot read $REPO as $ME."
     read_project check "$why" "$info"
     return 0
+  fi
+  if [ "$command $type" = "import User" ] && [ "${REPO%%/*}" = "$ME" ]; then
+    die "$REPO is the public repository. Give the private one." "For example: gh bot-flow import 12 -R my-org/${REPO#*/}"
   fi
   [ "$type" = Organization ] || die "$REPO is not in an organization." \
     "$why" \
@@ -300,7 +325,9 @@ mirror() {
 }
 
 finish() {
-  say "To publish a version, tag it in $REPO:"
+  say "To publish a version, tag it in a clone of $REPO:"
+  say "  git switch $DEFAULT"
+  say "  git pull"
   say "  git tag v1.0.0"
   say "  git push origin v1.0.0"
   say
@@ -512,6 +539,150 @@ init() {
   fi
 }
 
+# clean: a title or a name from outside, without control characters.
+clean() { tr -d '\000-\037\177'; }
+
+# lower TEXT: in small letters, to compare names of repositories.
+lower() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
+
+# quiet_git ARGS: git in the temporary clone, without hooks, with the login of gh.
+quiet_git() {
+  git -C "$WORK" -c core.hooksPath=/dev/null -c credential.helper= \
+    -c credential.helper='!gh auth git-credential' "$@"
+}
+
+# import brings a pull request of the public repository into the project. All its changes become one
+# commit, by the same author, on the branch contribution-N. The line "Contribution:" in the message
+# tells mirror-push which commit was accepted, so the release can be linked to it.
+import() {
+  local number='' link='' repo='' args=() info state base head login files title pr branch old='' from tip commit msg author
+  while [ $# -gt 0 ]; do
+    case $1 in
+      [0-9]* | '#'[0-9]*) [ -z "$number" ] || die "only one pull request at a time."; number=${1#\#} ;;
+      *github.com/*/pull/*)
+        [ -z "$number" ] || die "only one pull request at a time."
+        [[ $1 =~ ^(https?://)?github\.com/([^/]+/[^/]+)/pull/([0-9]+)([/?#].*)?$ ]] ||
+          die "$1 is not a link to a pull request."
+        link=${BASH_REMATCH[2]} number=${BASH_REMATCH[3]}
+        ;;
+      -R | --repo)
+        [ $# -gt 1 ] || die "$1 needs the private repository." "For example: gh bot-flow import 12 -R my-org/my-app"
+        [ -z "$repo" ] || die "only one repository at a time."
+        repo=$2
+        shift
+        ;;
+      --repo=*) [ -z "$repo" ] || die "only one repository at a time."; repo=${1#--repo=} ;;
+      -*) args+=("$1") ;;
+      *) die "unknown argument $1." "Give the private repository with -R: gh bot-flow import 12 -R $1" ;;
+    esac
+    shift
+  done
+  read_project import "bot-flow works only in an organization." ${args[@]+"${args[@]}"} ${repo:+"$repo"}
+  [[ $number =~ ^[1-9][0-9]*$ ]] || die "tell which pull request." "For example: gh bot-flow import 12 -R $REPO"
+  PUBLIC=$ME/${REPO#*/} branch=contribution-$number
+  if [ -n "$link" ] && [ "$(lower "$link")" != "$(lower "$PUBLIC")" ]; then
+    die "$link is not the public repository of $REPO." \
+      "The public repository is that of the account in gh: $PUBLIC. If $link is yours, change to it: gh auth switch"
+  fi
+  info=$(gh api "repos/$PUBLIC/pulls/$number" \
+    --jq '[.state, .base.ref, .head.sha, .user.login, .changed_files, .title] | map(tostring) | join(" ")' 2>&1) ||
+    die "could not read the pull request $number of $PUBLIC." "$info"
+  read -r state base head login files title <<<"$(clean <<<"$info")"
+  [ "$state" = open ] || die "the pull request $number of $PUBLIC is $state."
+  [ "$files" -le 3000 ] || die "the pull request changes $files files, too many to check."
+  # A workflow from outside would run in the private project, where it could read the secrets.
+  files=$(gh api --paginate "repos/$PUBLIC/pulls/$number/files?per_page=100" \
+    --jq '.[] | (.filename, (.previous_filename // empty))') || die "could not read the files of the pull request."
+  if grep -Eiq '^"?\.github/' <<<"$files"; then
+    die "the pull request changes files in .github/, which could read the secrets of $REPO." \
+      "Read it, and make that change yourself: https://github.com/$PUBLIC/pull/$number/files"
+  fi
+  pr=$(gh api "repos/$REPO/pulls?state=all&head=${REPO%%/*}:$branch" \
+    --jq '.[0] // empty | [(if .merged_at then "merged" else .state end), .html_url] | join(" ")') ||
+    die "could not read the pull requests of $REPO."
+  case $pr in
+    merged*)
+      say "It is already accepted: ${pr#* }"
+      say "The next release of $REPO publishes it."
+      return 0
+      ;;
+  esac
+
+  WORK=$(mktemp -d)
+  trap 'rm -rf "$WORK"' EXIT
+  git init -q "$WORK"
+  quiet_git fetch -q --no-tags "https://github.com/$REPO.git" "+refs/heads/$DEFAULT:refs/project" ||
+    die "could not download $REPO."
+  quiet_git fetch -q --no-tags "https://github.com/$PUBLIC.git" "+refs/heads/$base:refs/base" \
+    "+refs/pull/$number/head:refs/head" || die "could not download the pull request."
+  [ "$(quiet_git rev-parse refs/head)" = "$head" ] || die "the pull request changed just now." "Run this again."
+  from=$(quiet_git merge-base refs/base refs/head) || die "the pull request does not start from $PUBLIC."
+  tip=refs/project
+  if [ -n "$(gh api "repos/$REPO/git/matching-refs/heads/$branch" --jq ".[] | select(.ref == \"refs/heads/$branch\") | .ref")" ]; then
+    # It was brought before: add only what is new since then.
+    quiet_git fetch -q --no-tags "https://github.com/$REPO.git" "+refs/heads/$branch:refs/before" ||
+      die "could not download the branch $branch."
+    tip=refs/before
+    old=$(quiet_git log -20 --format=%B refs/before | sed -n "s|^Contribution: $PUBLIC#$number \([0-9a-f]\{40\}\) by .*|\1|p" | head -n 1)
+    [ -n "$old" ] || die "$REPO has a branch $branch that this command did not make." "Rename or delete it."
+    quiet_git cat-file -e "$old^{commit}" 2>/dev/null ||
+      quiet_git fetch -q --no-tags "https://github.com/$PUBLIC.git" "$old" || die "could not download $old."
+    from=$old
+  fi
+
+  say "$PUBLIC#$number  ->  $REPO"
+  say
+  say "  $title"
+  say "  by $login"
+  say
+  quiet_git --no-pager diff --no-ext-diff --no-textconv --no-color --stat=100 "$from" refs/head | sed 's/^/  /'
+  say
+  if [ "$old" != "$head" ]; then
+    say "Its code will run in your checks, inside the private project. Read it first:"
+    say "  https://github.com/$PUBLIC/pull/$number/files"
+    say
+  fi
+  [ "$old" = "$head" ] || confirm "Bring it?"
+
+  if [ "$old" != "$head" ]; then
+    author=$(quiet_git log -1 --format='%an' refs/head)
+    msg="$title
+
+Contribution: $PUBLIC#$number $head by $login"
+    # One commit with all the changes, then the same commit on top of the project. Git compares the
+    # three versions, so the private files and the newer work stay.
+    commit=$(GIT_AUTHOR_NAME=$author GIT_AUTHOR_EMAIL=$(quiet_git log -1 --format='%ae' refs/head) \
+      GIT_COMMITTER_NAME=$ME GIT_COMMITTER_EMAIL=$ME@users.noreply.github.com \
+      quiet_git commit-tree "refs/head^{tree}" -p "$from" -m "$msg") || die "could not make the commit."
+    quiet_git checkout -q --detach "$tip"
+    if ! GIT_COMMITTER_NAME=$ME GIT_COMMITTER_EMAIL=$ME@users.noreply.github.com \
+      quiet_git -c commit.gpgsign=false cherry-pick "$commit" >/dev/null 2>&1; then
+      files=$(quiet_git diff --name-only --diff-filter=U)
+      [ -n "$files" ] || die "the project already has these changes."
+      die "the pull request conflicts with $REPO in:" "$files" \
+        "Publish a new version, and ask $login to update the pull request."
+    fi
+    quiet_git push -q "https://github.com/$REPO.git" "HEAD:refs/heads/$branch" ||
+      die "could not write the branch $branch in $REPO."
+    ok "the branch $branch is ready"
+  fi
+
+  case $pr in
+    open*) pr=${pr#* } ;;
+    *)
+      pr=$(gh pr create --repo "$REPO" --head "$branch" --base "$DEFAULT" --title "$title" \
+        --body "From https://github.com/$PUBLIC/pull/$number, by $login.") ||
+        die "could not open the pull request in $REPO." "Run this again."
+      ;;
+  esac
+  ok "the pull request is open"
+  say
+  say "Review it and accept it:"
+  say "  $pr"
+  say
+  say "Leave the public one open. The next release closes it, as merged."
+}
+
 # The lines of check. A problem counts, a note does not.
 good() { printf '  ok    %s\n' "$1"; }
 more() { [ $# -eq 0 ] || printf '        %s\n' "$@"; }
@@ -673,6 +844,12 @@ check_mirror() {
     bad "check.yml cannot be called by the mirror" \
       "It needs the trigger workflow_call, with the inputs tree and tag."
   fi
+  GOT=$(gh api "repos/$REPO/contents/.github/workflows/mirror.yml?ref=$DEFAULT" \
+    -H 'Accept: application/vnd.github.raw') || die "could not read mirror.yml of $REPO."
+  if ! grep -Eq '^ +pull-requests: read' <<<"$GOT" || ! grep -Eq '^ +repo-token:' <<<"$GOT"; then
+    note "a release cannot mark contributions as merged: mirror.yml is from before 0.22.0" \
+      "Replace it with https://github.com/$SOURCE/blob/main/templates/workflows/mirror.yml"
+  fi
   if [ "$ADMIN" = true ]; then
     token=$(saved MIRROR_TOKEN)
     good "the token is saved in $REPO"
@@ -725,6 +902,7 @@ check() {
 case ${1:-} in
   check) shift; check "$@" ;;
   init) shift; init "$@" ;;
+  import) shift; import "$@" ;;
   mirror) shift; mirror "$@" ;;
   '' | -h | --help | help) usage ;;
   *) die "unknown command $1." "See: gh bot-flow --help" ;;

@@ -139,6 +139,100 @@ t_init_does_not_force_a_fork_with_its_own_commits() { touch "$FAKE/diverged"; in
 t_init_tells_when_the_fork_takes_long() { touch "$FAKE/slow"; BOT_FLOW_WAIT=0 init; code 1 && has "still making bob/app"; }
 t_init_help() { run init --help; code 0 && has "FLAGS" && has "signed in as yourself"; }
 
+# ---------- import ----------
+
+# outside: the project has a private file and newer work; ana/app has the release, and pull request 7
+# of eva, who changes README.md. Only local repositories: an https request fails.
+outside() {
+  local w=$FAKE/w
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_ALLOW_PROTOCOL=file GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0="url.$FAKE/org.git.insteadOf" GIT_CONFIG_VALUE_0=https://github.com/org/app.git \
+    GIT_CONFIG_KEY_1="url.$FAKE/ana.git.insteadOf" GIT_CONFIG_VALUE_1=https://github.com/ana/app.git
+  git init -q --bare -b main "$FAKE/org.git"; git init -q --bare -b main "$FAKE/ana.git"; git init -q -b main "$w"
+  git -C "$w" config user.name Ana; git -C "$w" config user.email ana@example.org
+  printf '%s\n' one two three four five six seven >"$w/README.md"
+  git -C "$w" add -A; git -C "$w" commit -qm "Release v0.1.0"; git -C "$w" push -q "$FAKE/ana.git" main
+  git -C "$w" switch -qc pr; git -C "$w" config user.name Eva; git -C "$w" config user.email eva@example.org
+  propose seven SEVEN
+  git -C "$w" switch -q --orphan private; git -C "$w" config user.name Ana
+  printf '%s\n' ONE two three four five six seven >"$w/README.md"; echo secret >"$w/AGENTS.md"
+  git -C "$w" add -A; git -C "$w" commit -qm "private work"; git -C "$w" push -q "$FAKE/org.git" private:main
+  git -C "$w" switch -q pr
+  echo README.md >"$FAKE/public-files"
+}
+# propose FROM TO: one more commit of eva in the pull request.
+propose() {
+  sed -i.bak "s/^$1\$/$2/" "$FAKE/w/README.md"; rm -f "$FAKE/w/README.md.bak"
+  git -C "$FAKE/w" commit -qam "change $1"
+  git -C "$FAKE/w" push -q "$FAKE/ana.git" "+HEAD:refs/pull/7/head"
+  HEAD7=$(git -C "$FAKE/w" rev-parse HEAD)
+  echo "open main $HEAD7 eva 1 Fix the README" >"$FAKE/public-pr"
+}
+in_org() { git -C "$FAKE/org.git" "$@"; }
+bring() { run import 7 -R org/app --yes; }
+t_import_brings_the_change_with_its_author() {
+  outside; bring
+  code 0 && log_is "pr " && has "https://github.com/org/app/pull/1" && has "by eva" || return 1
+  [ "$(in_org log -1 --format='%an <%ae>' contribution-7)" = "Eva <eva@example.org>" ] &&
+    [ "$(in_org show contribution-7:README.md | tr '\n' ' ')" = "ONE two three four five six SEVEN " ] &&
+    [ "$(in_org show contribution-7:AGENTS.md)" = secret ] &&
+    [ "$(in_org rev-list --count main..contribution-7)" = 1 ] &&
+    in_org log -1 --format=%B contribution-7 | grep -Fxq "Contribution: ana/app#7 $HEAD7 by eva"
+}
+t_import_without_a_yes_changes_nothing() {
+  outside; run import 7 -R org/app; code 1 && log_is "" && ! in_org rev-parse -q --verify refs/heads/contribution-7 >/dev/null
+}
+t_import_again_adds_only_what_is_new() {
+  outside; bring; propose six SIX; echo "open https://github.com/org/app/pull/1" >"$FAKE/org-pr"; : >"$FAKE/log"; bring
+  code 0 && log_is "" && [ "$(in_org rev-list --count main..contribution-7)" = 2 ] &&
+    [ "$(in_org show contribution-7:README.md | tr '\n' ' ')" = "ONE two three four five SIX SEVEN " ]
+}
+t_import_again_with_nothing_new_changes_nothing() {
+  outside; bring; echo "open https://github.com/org/app/pull/1" >"$FAKE/org-pr"; : >"$FAKE/log"; run import 7 -R org/app
+  code 0 && log_is "" && has "pull/1" && [ "$(in_org rev-list --count main..contribution-7)" = 1 ]
+}
+t_import_after_the_merge_says_so() {
+  outside; echo "merged https://github.com/org/app/pull/1" >"$FAKE/org-pr"; bring; code 0 && has "already accepted" && log_is ""
+}
+t_import_refuses_workflow_files() {
+  outside; printf '%s\n' README.md .github/workflows/check.yml >"$FAKE/public-files"; bring
+  code 1 && has "could read the secrets" && log_is "" && ! in_org rev-parse -q --verify refs/heads/contribution-7 >/dev/null
+}
+t_import_tells_about_a_conflict() { outside; propose one uno; bring; code 1 && has "conflicts with org/app" && has "README.md" && log_is ""; }
+t_import_refuses_a_closed_pull_request() { outside; sed -i.bak 's/^open/closed/' "$FAKE/public-pr"; bring; code 1 && has "is closed"; }
+t_import_keeps_a_branch_it_did_not_make() {
+  outside; in_org branch contribution-7 main; bring; code 1 && has "did not make" && log_is ""
+}
+t_import_stops_when_the_pull_request_moves() {
+  outside; git -C "$FAKE/w" commit -q --allow-empty -m more; git -C "$FAKE/w" push -q "$FAKE/ana.git" "HEAD:refs/pull/7/head"
+  bring; code 1 && has "changed just now" && log_is ""
+}
+t_import_shows_no_control_characters() {
+  outside; printf 'open main %s eva 1 Fix \033[31mred\n' "$HEAD7" >"$FAKE/public-pr"; bring; code 0 && ! grep -q $'\033' <<<"$OUT"
+}
+t_import_takes_a_hash() { outside; run import '#7' -R org/app --yes; code 0 && has "by eva"; }
+t_import_takes_the_link() {
+  outside; run import https://github.com/Ana/app/pull/7/files -R org/app --yes; code 0 && has "by eva"
+}
+t_import_refuses_a_link_to_another_repository() {
+  outside; run import https://github.com/eva/app/pull/7 -R org/app --yes
+  code 1 && has "eva/app is not the public repository of org/app" && has "ana/app" && log_is ""
+}
+t_import_refuses_a_link_that_is_not_a_pull_request() {
+  run import https://github.com/ana/app/pull/x -R org/app; code 1 && has "is not a link to a pull request"
+}
+t_import_in_the_public_clone_asks_for_the_private_one() {
+  echo ana/app >"$FAKE/folder"; run import 7; code 1 && has "ana/app is the public repository" && has "import 12 -R my-org/app"
+}
+t_import_takes_the_long_repo_flag() { outside; run import 7 --repo=org/app -y; code 0 && has "by eva"; }
+t_import_refuses_the_repository_without_the_flag() {
+  run import 7 org/app; code 1 && has "unknown argument org/app" && has "import 12 -R org/app"
+}
+t_import_needs_the_repository_after_the_flag() { run import 7 -R; code 1 && has "needs the private repository"; }
+t_a_short_yes_works() { run mirror org/app -y; code 0 && has "https://github.com/org/app/pull/1"; }
+t_import_needs_a_number() { run import -R org/app; code 1 && has "tell which pull request"; }
+t_import_help() { run import --help; code 0 && has "NUMBER"; }
+
 # ---------- check ----------
 
 # working: a project with the agent and the mirror, all in order.
@@ -188,6 +282,9 @@ t_check_shows_what_waits_for_the_user() {
 }
 t_check_notes_work_without_a_pull_request() { working; echo 2 >"$FAKE/compare-dev"; check 0 "no open pull request"; }
 t_check_notes_an_old_version() { working; echo v99.0.0 >"$FAKE/latest"; check 0 "not on the latest bot-flow, v99.0.0: sync-fork.yml"; }
+t_check_notes_a_mirror_file_without_links() {
+  working; sed -i.bak '/pull-requests: read/d' "$FAKE/main-mirror.yml"; check 0 "cannot mark contributions as merged"
+}
 t_check_finds_a_check_file_the_mirror_cannot_call() { working; echo "on: push" >"$FAKE/main-check.yml"; check 1 "cannot be called by the mirror"; }
 t_check_finds_a_missing_public_repository() { working; rm "$FAKE/public"; check 1 "ana/app does not exist"; }
 t_check_says_what_the_account_cannot_see() {

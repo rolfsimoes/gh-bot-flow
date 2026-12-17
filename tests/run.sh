@@ -16,7 +16,7 @@ ensure_pyyaml || exit 1
 
 t_version_file_is_0_20_0() {
   setup
-  req eq "$VERSION" 0.21.0
+  req eq "$VERSION" 0.22.0
 }
 
 t_no_action_has_a_secret_or_a_credential_url_in_a_run_block_and_none_reads_secrets() {
@@ -469,7 +469,7 @@ t_mirror_yml_every_gh_call_line_sets_gh_token_for_that_call() {
   printf '%s\n' "$lines" | grep -Eq 'gh release create' || return 1
   printf '%s\n' "$lines" | grep -Eq 'gh release view' || return 1
   # shellcheck disable=SC2016
-  bad=$(printf '%s\n' "$lines" | grep -Evc 'GH_TOKEN=\$MIRROR_TOKEN gh (api|auth|release)' || true)
+  bad=$(printf '%s\n' "$lines" | grep -Evc 'GH_TOKEN=\$(MIRROR|REPO)_TOKEN gh (api|auth|release)' || true)
   req eq "$bad" 0
 }
 

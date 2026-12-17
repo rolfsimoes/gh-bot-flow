@@ -92,9 +92,11 @@ The command tells you what it will do and asks before it starts. It creates the 
 your account, helps you to create a token, and opens a pull request with the workflow files. Accept
 the pull request, and the mirror is on.
 
-From then on, a version tag is all it takes:
+From then on, a version tag is all it takes. In a clone of your private project:
 
 ```bash
+git clone https://github.com/my-org/my-app.git
+cd my-app
 git tag v1.0.0
 git push origin v1.0.0
 ```
@@ -102,6 +104,28 @@ git push origin v1.0.0
 Your own checks run first, and a failure stops the release. If they pass, the files go to the public
 repository as one new commit, without your private history. The release waits as a draft until you
 click *Publish*.
+
+For the next version, update the clone first:
+
+```bash
+git switch main
+git pull
+git tag v1.1.0
+git push origin v1.1.0
+```
+
+### When someone contributes
+
+People see the public project, so their pull requests arrive there. Bring one into your private
+project by its number:
+
+```bash
+gh bot-flow import 12 -R my-org/my-app
+```
+
+Its link works too. It shows what changes, asks, and opens a pull request in your project, with the author's name in the
+commit. You review it and accept it there. The next release marks the public pull request as
+**Merged**, and thanks its author in the notes.
 
 ## Check that it works
 
@@ -129,5 +153,6 @@ Agent
 - [Set up an agent by hand](docs/setup.md): what `init` does, and the agent's daily work.
 - [Reference](docs/reference.md): the files, the tokens, the mirror, the updates, and what to do when something fails.
 - [Issues](https://github.com/rolfsimoes/gh-bot-flow/issues): questions and problems.
+- [Contributing](CONTRIBUTING.md): report a problem, or propose a change.
 
 This repository is published with bot-flow. It is free software, under the [MIT License](LICENSE).
