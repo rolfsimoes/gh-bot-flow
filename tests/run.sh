@@ -16,7 +16,7 @@ ensure_pyyaml || exit 1
 
 t_version_file_is_the_release_version() {
   setup
-  req eq "$VERSION" 0.24.0
+  req eq "$VERSION" 0.25.0
 }
 
 t_no_action_has_a_secret_or_a_credential_url_in_a_run_block_and_none_reads_secrets() {
@@ -273,6 +273,29 @@ t_sync_fork_yml_the_only_forced_update_is_dev() {
   # shellcheck disable=SC2016
   req eq "$calls" 'move_branch "$BRANCH" false
 move_branch dev true'
+}
+
+# One push has no lease: the plain one in the commands printed for a merge commit. It forces nothing.
+t_upstream_pr_pushes_only_dev_with_a_lease_never_forced() {
+  setup
+  local pushes p r plain='&& git push origin dev:refs/heads/dev"'
+  req test -f "$ACT_UF" || return 1
+  # a command split by a backslash is joined first
+  pushes=$(run_blocks "$ACT_UF" | sed -e ':a' -e '/\\$/N; s/\\\n//; ta' | grep -E 'git .*push ')
+  req eq "$(grep -Fc -- "$plain" <<<"$pushes")" 1 || return 1
+  pushes=$(grep -Fv -- "$plain" <<<"$pushes")
+  req test -n "$pushes" || return 1
+  while IFS= read -r p; do
+    req grep -Fq -- '--force-with-lease=refs/heads/dev:' <<<"$p" || return 1
+    if grep -Eq -- '--force([[:space:]]|$)|--mirror|[[:space:]]-f([[:space:]]|$)|[[:space:]:"]\+[^[:space:]]' <<<"$p"; then
+      echo "# forced push in $ACT_UF: $p" >&2
+      return 1
+    fi
+    while IFS= read -r r; do
+      req eq "$r" refs/heads/dev || return 1
+    done < <(grep -o "refs/heads/[[:alnum:]_\${}-]*" <<<"${p#*--force-with-lease=refs/heads/dev:}")
+    req grep -Fq ':refs/heads/dev' <<<"$p" || return 1
+  done <<<"$pushes"
 }
 
 t_mirror_yml_checks_that_a_tag_commit_is_on_the_default_branch() {

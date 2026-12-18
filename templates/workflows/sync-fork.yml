@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Sync the fork branch
-        uses: rolfsimoes/gh-bot-flow/sync-fork@v0.24.0
+        uses: rolfsimoes/gh-bot-flow/sync-fork@v0.25.0
         with:
           fork-token: ${{ secrets.FORK_SYNC_TOKEN }}
           repo-name: ${{ github.event.repository.name }}

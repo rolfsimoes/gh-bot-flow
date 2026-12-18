@@ -5,10 +5,19 @@ description: Opens, or updates, the pull request of the fork branch dev in the u
 # <fork owner>:dev into the upstream default branch. Whoever merged the last
 # pull request upstream is assigned and asked to review. Every value comes in
 # as an input.
+#
+# With no open pull request, it fetches both sides into a repository of its own
+# and decides with git. When dev still holds the commits of a pull request that
+# was squashed (the sync did not run, or came late), only the commits after them
+# are replayed on the upstream default branch, and dev is updated with a lease
+# on the commit that was read at the start. This is the only forced update here.
+# With a conflict, a merge commit in the new work, or a dev that moved
+# meanwhile, the job fails and changes nothing. The dev of an open pull request
+# is never changed.
 
 inputs:
   pr-token:
-    description: Token of the fork owner that can read the fork and open pull requests upstream.
+    description: Token of the fork owner that can write to the fork, workflow files too, and open pull requests upstream.
     required: false
     default: ''
   repo-token:
@@ -41,6 +50,20 @@ runs:
         head="$HEAD_OWNER:dev"
 
         echo "Upstream: $upstream"
+        work=$(mktemp -d "$RUNNER_TEMP/upstream-pr.XXXXXX")
+        trap 'rm -rf "$work"' EXIT
+
+        # die TEXT: ends the job with an error, on stderr so that $(...) does not take it.
+        die() { echo "::error::$1" >&2; exit 1; }
+
+        # read_dev: prints the sha of dev in the fork.
+        read_dev() {
+          GH_TOKEN="$REPO_TOKEN" gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/dev" \
+            --jq '.[] | select(.ref == "refs/heads/dev") | .object.sha'
+        }
+        # Read once: the checks, the replay and the lease all use this sha.
+        dev=$(read_dev) || die "Could not read dev of $GITHUB_REPOSITORY."
+        [ -n "$dev" ] || die "$GITHUB_REPOSITORY has no branch dev."
 
         # Assign whoever merged the last pull request upstream and ask them to
         # review; a refusal only warns.
@@ -62,32 +85,123 @@ runs:
             --jq '[.requested_reviewers[].login] | join(" ")' || echo "::warning::Could not ask $login to review."
         }
 
-        existing=$(gh api "repos/$upstream/pulls?state=open&head=$head" --jq '.[0].number // empty')
+        existing=$(gh api "repos/$upstream/pulls?state=open&head=$head" --jq '.[0].number // empty') \
+          || die "Could not read the open pull requests of $upstream."
         if [ -n "$existing" ]; then
           echo "Updated: https://github.com/$upstream/pull/$existing"
           notify "$existing"
           exit 0
         fi
 
-        base=$(gh api "repos/$upstream" --jq .default_branch)
-        # The commits are read in the fork, whose base branch follows upstream:
-        # the token of upstream does not reach the fork.
-        GH_TOKEN="$REPO_TOKEN" gh api "repos/$GITHUB_REPOSITORY/compare/$base...dev" > compare.json
-        ahead=$(jq .ahead_by compare.json)
+        base=$(gh api "repos/$upstream" --jq .default_branch) || die "Could not read $upstream."
+
+        # A repository of this job, with a git config of its own: gh writes the credential helper there,
+        # and nothing of the runner (hooks, signing, cleanup of messages) changes the result.
+        export GIT_CONFIG_GLOBAL=$work/gitconfig GIT_CONFIG_NOSYSTEM=1
+        git init -q -b work --template= "$work/repo"
+        cd "$work/repo"
+        git config maintenance.auto false
+        # Files are taken as they are in the commits, with no change of line ends and no filter.
+        mkdir -p .git/info
+        echo '* -text !filter !ident !working-tree-encoding' >.git/info/attributes
+        # git asks gh for the credential; gh reads the token from GH_TOKEN.
+        gh auth setup-git || die "Could not set up the git credential of UPSTREAM_PR_TOKEN."
+        fork_url="https://github.com/$GITHUB_REPOSITORY.git"
+        git fetch -q --no-tags "https://github.com/$upstream.git" "refs/heads/$base" \
+          || die "Could not fetch $base of $upstream."
+        main=$(git rev-parse FETCH_HEAD)
+        git fetch -q --no-tags "$fork_url" "$dev" || die "Could not fetch dev of $GITHUB_REPOSITORY."
+
+        # holds HEAD SHA: true when HEAD holds the commit SHA; false too when no one knows SHA.
+        holds() { git merge-base --is-ancestor "$2" "$1" 2>/dev/null; }
+
+        # The newest accepted head that dev still holds: upstream has its squash and not the head itself, and
+        # dev did not take the squash by a merge. One page is enough: the newest head covers the older ones, and dev
+        # starts again from upstream after each sync. Only pull requests into $base count: what another
+        # branch took is not accepted here.
+        merged=$(gh api "repos/$upstream/pulls?state=closed&head=$head&base=$base&per_page=30" \
+          --jq '[.[] | select(.merged_at != null)] | sort_by(.merged_at) | reverse | .[]
+            | "\(.head.sha) \(.merge_commit_sha // "none")"') \
+          || die "Could not read the closed pull requests of $upstream."
+        accepted=""
+        while read -r sha squash; do
+          if holds "$dev" "$sha" && ! holds "$main" "$sha" \
+            && holds "$main" "$squash" && ! holds "$dev" "$squash"; then
+            accepted=$sha
+            break
+          fi
+        done <<<"$merged"
+
+        # by_hand REASON [COMMANDS]: stops, with the commands that fix dev in the clone of the agent: those
+        # of the replay, if none are given. They are one line, so that a failure stops the rest, and the
+        # lease takes only the dev that was read here.
+        by_hand() {
+          local replay="git rebase --onto upstream/$base $accepted dev && git push --force-with-lease=refs/heads/dev:$dev origin dev:refs/heads/dev"
+          echo "dev was not updated and no pull request was opened. To fix dev by hand, run this line in"
+          echo "your clone, where origin is the fork and upstream is $upstream:"
+          echo "  git fetch origin && git fetch upstream && git switch dev && git merge --ff-only origin/dev && ${2:-$replay}"
+          echo "If it stops at a conflict: solve it, finish that step, then run the last command."
+          die "dev holds accepted commits, and $1. The commands to fix it are in the log."
+        }
+
+        # Replay the commits after the accepted head on upstream, and update dev.
+        if [ -n "$accepted" ]; then
+          # A replay leaves merge commits out, with what was edited only in them: here upstream is merged.
+          [ "$(git rev-list --count --min-parents=2 "$accepted..$dev")" = 0 ] \
+            || by_hand "the new work has a merge commit" \
+              "git merge --no-edit upstream/$base && git push origin dev:refs/heads/dev"
+          # The committer is the one who makes the new commits: this job. The author stays.
+          export GIT_COMMITTER_NAME="github-actions[bot]"
+          export GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q --detach "$dev"
+          # The output holds messages of commits, which the runner could take as commands: it is not shown.
+          if ! git rebase --empty=drop --onto "$main" "$accepted" >"$work/rebase.log" 2>&1; then
+            [ -z "$(git ls-files --unmerged)" ] \
+              || by_hand "the new commit $(git rev-parse REBASE_HEAD) has a conflict with $base"
+            by_hand "the new ones could not be replayed on $base"
+          fi
+          new=$(git rev-parse HEAD)
+          # When upstream has the files of the accepted head, the replay must give the files of dev.
+          if [ "$(git rev-parse "$main^{tree}")" = "$(git rev-parse "$accepted^{tree}")" ] \
+            && [ "$(git rev-parse "$new^{tree}")" != "$(git rev-parse "$dev^{tree}")" ]; then
+            by_hand "the replay of the new ones gave other files"
+          fi
+          if [ "$new" = "$main" ]; then
+            echo "All of dev is already accepted in $base; no pull request."
+            exit 0
+          fi
+          if ! git push -q --force-with-lease=refs/heads/dev:"$dev" "$fork_url" "$new:refs/heads/dev"; then
+            now=$(read_dev) || now=$dev
+            [ "$now" != "$dev" ] || by_hand "the fork refused the update"
+            die "dev moved during the repair. The run of the newer push does it; if there is none, run this job again."
+          fi
+          echo "dev held commits that are already accepted. Now it holds only the new ones."
+          echo "  old dev: $dev"
+          echo "  new dev: $new"
+          echo "To bring a clone in line (origin is the fork), with the commits you did not push kept on top:"
+          echo "  git fetch origin && git rebase --onto origin/dev $dev dev"
+          dev=$new
+        fi
+
+        ahead=$(git rev-list --count "$main..$dev")
         if [ "$ahead" = "0" ]; then
           echo "dev has nothing that $base lacks; no pull request."
           exit 0
         fi
-        title=$(jq -r '.commits[-1].commit.message | split("\n")[0]' compare.json)
+        # subject COMMIT: prints the first line of its message.
+        subject() { git log -1 --format=%B "$1" | sed -n 1p; }
+        title=$(subject "$dev")
         if [ "$ahead" != "1" ]; then
           title="$title (+$((ahead - 1)) more)"
         fi
-        jq -r '.commits[] | "- " + (.commit.message | split("\n")[0])' compare.json > body.md
+        for commit in $(git rev-list --reverse "$main..$dev"); do
+          printf -- '- %s\n' "$(subject "$commit")"
+        done >"$work/body.md"
 
         if ! gh api -X POST "repos/$upstream/pulls" \
-          -f title="$title" -f head="$head" -f base="$base" -F body=@body.md > pr.json; then
-          jq -c '{message, errors}' pr.json || cat pr.json
+          -f title="$title" -f head="$head" -f base="$base" -F body=@"$work/body.md" >"$work/pr.json"; then
+          jq -c '{message, errors}' "$work/pr.json" || cat "$work/pr.json"
           exit 1
         fi
-        echo "Opened: $(jq -r .html_url pr.json)"
-        notify "$(jq -r .number pr.json)"
+        echo "Opened: $(jq -r .html_url "$work/pr.json")"
+        notify "$(jq -r .number "$work/pr.json")"

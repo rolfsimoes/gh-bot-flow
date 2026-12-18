@@ -61,7 +61,13 @@ You merge it. Squash is the usual choice: one pull request, one commit. Then the
 - `main` of the fork follows `main` of your project.
 - `dev` starts again from `main`.
 
-That reset of `dev` is the only forced update, and it happens only after the merge.
+`dev` is updated by force in two cases. After the merge, `dev` starts again from `main`. Before a
+pull request, when `dev` still holds commits that were accepted, `upstream-pr` puts only the new
+commits on top of `main` and updates `dev`. Work that is not accepted yet is kept. The old commits stay
+in the pull request where they were accepted, also if you reverted it later.
+
+In both cases the agent takes the new `dev` before it goes on, with `git pull --rebase`. It never
+pushes an old `dev` by force: that brings the accepted commits back.
 
 ## The files
 
@@ -197,7 +203,7 @@ on:
 The workflow files call bot-flow by version:
 
 ```yaml
-uses: rolfsimoes/gh-bot-flow/sync-fork@v0.24.0
+uses: rolfsimoes/gh-bot-flow/sync-fork@v0.25.0
 ```
 
 Dependabot opens one pull request for all the action updates, and keeps at most one such pull request open. Add `.github/dependabot.yml`:
@@ -249,6 +255,7 @@ Other cases:
 | The fork "has commits of its own" | Someone pushed to `main` of the fork. Move those commits to `dev` |
 | Your checks do not run on the agent's pull requests | In a private project, go to *Settings > Actions > General* and allow workflows from fork pull requests |
 | The mirror fails after some months | The token expired: `gh bot-flow mirror my-org/my-app --new-token` |
+| `Open the pull request` fails and says that `dev` holds accepted commits | Run the command that its log shows, in the agent's clone |
 
 When a release fails, fix the problem in a pull request. Then delete the tag and create it again:
 
