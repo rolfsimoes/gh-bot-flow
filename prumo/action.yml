@@ -8,7 +8,7 @@ description: Runs every check of a prumo repo through .prumo/check.
 
 inputs:
   base-sha:
-    description: The base sha of the pull request, or the sha before the push.
+    description: The base sha of the pull request.
     required: false
     default: ''
 

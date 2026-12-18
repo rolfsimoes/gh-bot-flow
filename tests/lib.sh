@@ -493,7 +493,7 @@ upstream_dry() {
 # prumo_dry [KEY=VALUE...]: the prumo workflow for a pull request in an org repo.
 prumo_dry() {
   dry "$PF" github.event_name=pull_request github.event.pull_request.base.sha=basesha \
-    github.event.before=beforesha "$@"
+    "$@"
 }
 
 # prumo_check BODY: a .prumo/check with that shell body in the work tree of the dry run.

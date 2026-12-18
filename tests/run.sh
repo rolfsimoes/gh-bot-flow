@@ -14,9 +14,9 @@ ensure_pyyaml || exit 1
 
 # ---------- all flow files ----------
 
-t_version_file_is_0_20_0() {
+t_version_file_is_the_release_version() {
   setup
-  req eq "$VERSION" 0.22.0
+  req eq "$VERSION" 0.23.0
 }
 
 t_no_action_has_a_secret_or_a_credential_url_in_a_run_block_and_none_reads_secrets() {
@@ -227,7 +227,32 @@ u = u[0]
 assert u["package-ecosystem"] == "github-actions", u
 assert u.get("directory") == "/" or u.get("directories") == ["/"], u
 assert u["schedule"]["interval"] == "weekly", u
-assert "exclude-paths" not in u, u' "$TDEP"
+assert "exclude-paths" not in u, u
+assert u["open-pull-requests-limit"] == 1, u
+assert len(u["groups"]) == 1 and list(u["groups"].values())[0]["patterns"] == ["*"], u["groups"]' "$TDEP"
+}
+
+t_prumo_template_runs_on_pull_request_only_and_cancels_a_superseded_run() {
+  setup
+  req yaml_py "$TWFDIR/prumo.yml" 'p = d.get("on") if "on" in d else d.get(True)
+assert "push" not in p and list(p) == ["pull_request"], list(p)
+c = d["concurrency"]
+assert c["group"] == "prumo-\x24{{ github.event.pull_request.number }}", c
+assert c["cancel-in-progress"] is True, c
+w = d["jobs"]["prumo"]["steps"][-1]["with"]
+assert w["base-sha"] == "\x24{{ github.event.pull_request.base.sha }}", w'
+}
+
+t_sync_fork_template_job_if_runs_only_on_the_default_branch_and_keeps_the_old_guards() {
+  setup
+  local c
+  c=$(job_if_lines "$TWFDIR/sync-fork.yml")
+  req eq "$(printf '%s\n' "$c" | grep -Fc 'github.ref_name == github.event.repository.default_branch')" 1 || return 1
+  req grep -Fq '!github.event.repository.fork' <<<"$c" || return 1
+  req grep -Fq "github.event.repository.owner.type == 'Organization'" <<<"$c" || return 1
+  req grep -Fq '!github.event.deleted' <<<"$c" || return 1
+  req yaml_py "$TWFDIR/sync-fork.yml" 'p = d.get("on") if "on" in d else d.get(True)
+assert list(p) == ["push"] and p["push"]["branches"] == ["**"], p'
 }
 
 t_sync_fork_template_permissions_are_contents_read_and_pull_requests_read() {
@@ -1023,6 +1048,22 @@ t_check_repo_a_prumo_yml_that_differs_fails_naming_it() {
   echo '# local change' >>"$R/.github/workflows/prumo.yml"
   check_repo "$R"
   req eq "$RC" 1 && req grep -Fq 'prumo.yml' "$T/out"
+}
+
+t_check_repo_a_prumo_yml_with_the_old_push_trigger_differs_from_the_template() {
+  setup
+  repo_sample || return 1
+  local f=$R/.github/workflows/prumo.yml
+  # the on: block of 0.22.0: pull_request and a push to main; every other line stays
+  awk '/^on:/ { on = 1 } on && /^[a-z]/ && !/^on:/ { on = 0 }
+    on && (/^  push:/ || /^    branches:/) { next }
+    { print } on && /^  pull_request:$/ { print "  push:"; print "    branches: [main]" }' \
+    "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+  req eq "$(diff "$TWFDIR/prumo.yml" "$f" | grep -c '^[<>]')" 2 \
+    && req eq "$(diff "$TWFDIR/prumo.yml" "$f" | grep '^>' | tr '\n' '|')" '>   push:|>     branches: [main]|' \
+    || return 1
+  check_repo "$R"
+  req eq "$RC" 1 && req grep -Fq 'differs from bot-flow: .github/workflows/prumo.yml' "$T/out"
 }
 
 # ---------- prumo adoption, lib.sh, mirror tree ----------

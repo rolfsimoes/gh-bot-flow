@@ -738,7 +738,7 @@ check_version() {
   say "Version"
   if [ -z "$old" ]; then good "on the latest bot-flow, $latest"; return 0; fi
   note "not on the latest bot-flow, $latest:$old" \
-    "Dependabot can update it: https://github.com/$SOURCE/blob/main/docs/reference.md#updates"
+    "update it, see: https://github.com/$SOURCE/blob/main/docs/reference.md#updates"
 }
 
 # saved NAME: when the secret was saved, from SECRETS, or nothing.

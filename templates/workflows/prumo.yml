@@ -3,16 +3,19 @@ name: Prumo
 
 # Runs every check of a prumo repo through `.prumo/check`, with the full
 # history and tags, and gives the base sha in `PRUMO_BASE_SHA`: the base of the
-# pull request, or the sha before the push. A repo without a `.prumo` folder is
-# not a prumo repo; the job then does nothing.
+# pull request. It runs on each pull request; a newer push to the same pull
+# request cancels the older run. A repo without a `.prumo` folder is not a prumo
+# repo; the job then does nothing.
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
+
+concurrency:
+  group: prumo-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   prumo:
@@ -20,6 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Run the prumo checks
-        uses: rolfsimoes/gh-bot-flow/prumo@v0.22.0
+        uses: rolfsimoes/gh-bot-flow/prumo@v0.23.0
         with:
-          base-sha: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          base-sha: ${{ github.event.pull_request.base.sha }}

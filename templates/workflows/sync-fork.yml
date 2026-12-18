@@ -1,10 +1,11 @@
 # bot-flow
 name: Sync fork
 
-# Runs in the upstream repository. After a push to a branch, moves the same
-# branch of the fork to the pushed commit. After a push to the default branch, a
+# Runs in the upstream repository. Only a push to the default branch starts a
+# job: it moves the fork branch of the same name to the pushed commit, and a
 # fork branch `dev` whose pull request was merged is reset to the default
-# branch, so the next change starts clean.
+# branch, so the next change starts clean. Pushes to other branches start no
+# job.
 #
 # The action uses only API calls; it needs no checkout of its own. A fork
 # shares the commits of its upstream, so a fork branch can point to a commit
@@ -28,11 +29,11 @@ concurrency:
 
 jobs:
   sync:
-    if: ${{ !github.event.repository.fork && github.event.repository.owner.type == 'Organization' && !github.event.deleted }}
+    if: ${{ !github.event.repository.fork && github.event.repository.owner.type == 'Organization' && !github.event.deleted && github.ref_name == github.event.repository.default_branch }}
     runs-on: ubuntu-latest
     steps:
       - name: Sync the fork branch
-        uses: rolfsimoes/gh-bot-flow/sync-fork@v0.22.0
+        uses: rolfsimoes/gh-bot-flow/sync-fork@v0.23.0
         with:
           fork-token: ${{ secrets.FORK_SYNC_TOKEN }}
           repo-name: ${{ github.event.repository.name }}

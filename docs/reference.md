@@ -195,10 +195,10 @@ on:
 The workflow files call bot-flow by version:
 
 ```yaml
-uses: rolfsimoes/gh-bot-flow/sync-fork@v0.22.0
+uses: rolfsimoes/gh-bot-flow/sync-fork@v0.23.0
 ```
 
-Dependabot can open a pull request for each new version. Add `.github/dependabot.yml`:
+Dependabot opens one pull request for all the action updates, and keeps at most one such pull request open. Add `.github/dependabot.yml`:
 
 ```yaml
 version: 2
@@ -207,7 +207,13 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns: ["*"]
 ```
+
+A release that changes the files the workflows hold, like 0.23.0, does not come by Dependabot. It comes once, in one pull request that copies the changed files and moves the tag. A release that changes only the tag comes by Dependabot.
 
 ## When something fails
 
@@ -236,7 +242,7 @@ Other cases:
 |---|---|
 | A push to `dev` opens no pull request | Open the *Actions* tab of the fork, as the agent, and enable the workflows |
 | `Secret UPSTREAM_PR_TOKEN is not set` | `gh bot-flow init my-org/my-app --new-token` |
-| The fork "has commits of its own" | Someone pushed to a branch that follows your project. Move those commits to `dev` |
+| The fork "has commits of its own" | Someone pushed to `main` of the fork. Move those commits to `dev` |
 | Your checks do not run on the agent's pull requests | In a private project, go to *Settings > Actions > General* and allow workflows from fork pull requests |
 | The mirror fails after some months | The token expired: `gh bot-flow mirror my-org/my-app --new-token` |
 
