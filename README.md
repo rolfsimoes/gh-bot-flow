@@ -63,7 +63,8 @@ request in your project. Accept it, and the agent can start. It clones its fork,
 git clone --branch dev https://github.com/my-agent/my-app.git
 ```
 
-From then on, the agent needs one rule: **work on `dev` and push**.
+From then on, the agent needs one rule: **work on `dev` and push**. The first pull request also writes
+this rule in `AGENTS.md`, where the agent reads it.
 
 ```bash
 git pull --rebase

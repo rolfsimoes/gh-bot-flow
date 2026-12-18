@@ -5,6 +5,11 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export PATH="$ROOT/tests/fake:$PATH"
 failed=0 count=0
+SEC=$ROOT/templates/agents-section.md
+# sec: the section of the template. A missing template gives a text no code can match.
+sec() {
+  if [ -f "$SEC" ]; then cat "$SEC"; else printf '<!-- bot-flow -->\nthe template is missing\n<!-- /bot-flow -->\n'; fi
+}
 
 setup() {
   FAKE=$(mktemp -d); export FAKE
@@ -19,6 +24,27 @@ setup() {
 run() { OUT=$("$ROOT/gh-bot-flow" "$@" 2>&1 <<<"${TOKEN_IN-good-token}"); CODE=$?; }
 has() { grep -Fq -- "$1" <<<"$OUT" || { echo "# missing: $1"; echo "$OUT" | sed 's/^/#   /'; return 1; }; }
 code() { [ "$CODE" = "$1" ] || { echo "# exit $CODE, not $1"; echo "$OUT" | sed 's/^/#   /'; return 1; }; }
+# same A B: the two files are equal byte for byte.
+same() { cmp -s "$1" "$2" || { echo "# $1 is not as expected:"; diff "$2" "$1" 2>&1 | sed 's/^/#   /'; return 1; }; }
+# added FILE: the file with the section added at its end, after an empty line.
+added() {
+  if [ -s "$1" ]; then cat "$1"; [ -z "$(tail -c1 "$1")" ] || echo; echo; fi
+  sec
+}
+# fresh: the text of a new AGENTS.md.
+fresh() { printf '# Agent rules\n\n'; sec; }
+# llms_ok NEW OLD: NEW is OLD, an empty line, and the section "## For agents" with one item.
+llms_ok() {
+  local n; n=$(wc -c <"$2" | tr -d ' ')
+  head -c "$n" "$1" | cmp -s - "$2" || { echo "# the old llms.txt changed"; return 1; }
+  tail -c +$((n + 1)) "$1" >"$FAKE/rest"
+  if [ -z "$(sed -n 1p "$FAKE/rest")" ] && [ "$(grep -c . "$FAKE/rest")" = 2 ] &&
+    [ "$(grep . "$FAKE/rest" | sed -n 1p)" = "## For agents" ] &&
+    [ "$(grep . "$FAKE/rest" | sed -n 2p | cut -c1-26)" = "- [AGENTS.md](AGENTS.md): " ]; then return 0; fi
+  echo "# bad end of llms.txt:"; sed 's/^/#   /' "$FAKE/rest"; return 1
+}
+# logged WORD: the log has a line that starts with WORD.
+logged() { grep -q "^$1" "$FAKE/log"; }
 log_is() { [ "$(tr '\n' ' ' <"$FAKE/log")" = "$1" ] || { echo "# log: $(tr '\n' ' ' <"$FAKE/log")"; return 1; }; }
 
 t_a_new_mirror_does_every_step() {
@@ -104,6 +130,7 @@ t_init_again_before_the_merge_uses_the_same_pull_request() {
 }
 t_init_again_after_the_merge_asks_for_nothing() {
   touch "$FAKE/main-sync-fork.yml" "$FAKE/main-upstream-pr.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
+  fresh >"$FAKE/main-AGENTS.md"
   TOKEN_IN='' run init org/app; code 0 && log_is "" && has "already works"
 }
 t_init_new_token_replaces_both() {
@@ -138,6 +165,191 @@ t_init_refuses_a_main_branch_named_dev() { echo "org/app Organization false true
 t_init_does_not_force_a_fork_with_its_own_commits() { touch "$FAKE/diverged"; init; code 1 && has "commits of its own" && [ ! -e "$FAKE/dev" ]; }
 t_init_tells_when_the_fork_takes_long() { touch "$FAKE/slow"; BOT_FLOW_WAIT=0 init; code 1 && has "still making bob/app"; }
 t_init_help() { run init --help; code 0 && has "FLAGS" && has "signed in as yourself"; }
+
+# ---------- init: the section in AGENTS.md ----------
+
+t_init_creates_agents_md_and_claude_md_in_the_same_commit() {
+  init; code 0 && log_is "$ALL_STEPS" && fresh >"$FAKE/exp" && same "$FAKE/tree-AGENTS.md" "$FAKE/exp" &&
+    printf '@AGENTS.md\n' >"$FAKE/exp" && same "$FAKE/tree-CLAUDE.md" "$FAKE/exp" &&
+    [ -e "$FAKE/tree-.github_workflows_sync-fork.yml" ] && [ -e "$FAKE/tree-.github_workflows_upstream-pr.yml" ]
+}
+t_init_does_not_create_llms_txt() { init; code 0 && [ -e "$FAKE/tree-AGENTS.md" ] && [ ! -e "$FAKE/tree-llms.txt" ]; }
+t_init_adds_the_section_at_the_end_of_agents_md() {
+  printf '# My rules\n\nBe kind.\n' >"$FAKE/fork-AGENTS.md"; init
+  code 0 && added "$FAKE/fork-AGENTS.md" >"$FAKE/exp" && same "$FAKE/tree-AGENTS.md" "$FAKE/exp"
+}
+t_init_adds_the_final_newline_that_agents_md_lacks() {
+  printf '# My rules\n\nBe kind.' >"$FAKE/fork-AGENTS.md"; init
+  code 0 && printf '# My rules\n\nBe kind.\n\n' >"$FAKE/exp" && sec >>"$FAKE/exp" &&
+    same "$FAKE/tree-AGENTS.md" "$FAKE/exp"
+}
+t_init_replaces_only_the_text_between_the_markers() {
+  printf 'intro\n\n<!-- bot-flow -->\nold words\n<!-- /bot-flow -->\n\nafter\n' >"$FAKE/fork-AGENTS.md"; init
+  code 0 && { printf 'intro\n\n'; sec; printf '\nafter\n'; } >"$FAKE/exp" && same "$FAKE/tree-AGENTS.md" "$FAKE/exp"
+}
+t_init_keeps_the_text_after_a_section_that_is_in_place() {
+  { printf 'intro\n\n'; sec; printf '\nafter\n'; } >"$FAKE/fork-AGENTS.md"; init
+  code 0 && grep -qx 'AGENTS.md ref=abc' "$FAKE/fork-reads" && [ ! -e "$FAKE/tree-AGENTS.md" ]
+}
+t_init_changes_nothing_when_the_section_is_in_place() {
+  fresh >"$FAKE/fork-AGENTS.md"; init
+  code 0 && log_is "$ALL_STEPS" && grep -qx 'AGENTS.md ref=abc' "$FAKE/fork-reads" &&
+    [ ! -e "$FAKE/tree-AGENTS.md" ] && [ ! -e "$FAKE/tree-CLAUDE.md" ] &&
+    [ ! -e "$FAKE/tree-llms.txt" ] && [ -e "$FAKE/tree-.github_workflows_sync-fork.yml" ]
+}
+t_init_leaves_claude_md_and_llms_txt_alone_when_agents_md_is_in_place() {
+  fresh >"$FAKE/fork-AGENTS.md"; echo "# Index" >"$FAKE/fork-llms.txt"; echo "other" >"$FAKE/fork-CLAUDE.md"; init
+  code 0 && grep -qx 'AGENTS.md ref=abc' "$FAKE/fork-reads" && [ ! -e "$FAKE/tree-CLAUDE.md" ] &&
+    [ ! -e "$FAKE/tree-llms.txt" ] && ! grep -q "NOTE: " <<<"$OUT"
+}
+t_init_keeps_a_claude_md_that_has_the_line() {
+  printf '# Claude\n@AGENTS.md\n' >"$FAKE/fork-CLAUDE.md"; init
+  code 0 && [ -e "$FAKE/tree-AGENTS.md" ] && [ ! -e "$FAKE/tree-CLAUDE.md" ] && ! grep -q "NOTE: " <<<"$OUT"
+}
+t_init_keeps_another_claude_md_and_tells_to_add_the_line() {
+  printf '# Claude\nBe brief.\n' | tee "$FAKE/main-CLAUDE.md" >"$FAKE/fork-CLAUDE.md"; init
+  code 0 && [ -e "$FAKE/tree-AGENTS.md" ] && [ ! -e "$FAKE/tree-CLAUDE.md" ] && has "NOTE:" && has "@AGENTS.md"
+}
+t_init_adds_a_section_to_llms_txt_that_has_no_link() {
+  printf '# App\n\n## Docs\n\n- [Guide](docs/guide.md): how to use it\n' >"$FAKE/fork-llms.txt"; init
+  code 0 && llms_ok "$FAKE/tree-llms.txt" "$FAKE/fork-llms.txt"
+}
+t_init_keeps_an_llms_txt_that_has_the_link() {
+  printf '# App\n\n- [AGENTS.md](AGENTS.md): rules\n' >"$FAKE/fork-llms.txt"; init
+  code 0 && [ -e "$FAKE/tree-AGENTS.md" ] && [ ! -e "$FAKE/tree-llms.txt" ]
+}
+t_init_reads_the_old_files_at_the_commit_of_dev() {
+  echo "bob/app org/app" >"$FAKE/fork"; echo work >"$FAKE/dev"; init
+  code 0 && grep -qx 'AGENTS.md ref=work' "$FAKE/fork-reads" && grep -qx 'CLAUDE.md ref=work' "$FAKE/fork-reads" &&
+    grep -qx 'llms.txt ref=work' "$FAKE/fork-reads"
+}
+t_init_reads_the_old_files_at_the_default_branch_when_there_is_no_dev() {
+  init; code 0 && grep -qx 'AGENTS.md ref=abc' "$FAKE/fork-reads"
+}
+t_init_stops_when_a_start_marker_has_no_end() {
+  echo "bob/app org/app" >"$FAKE/fork"; echo triage >"$FAKE/role"
+  printf 'x\n<!-- bot-flow -->\nhalf\n' >"$FAKE/fork-AGENTS.md"; init
+  code 1 && has "AGENTS.md" && log_is ""
+}
+t_init_stops_when_an_old_file_cannot_be_read() {
+  touch "$FAKE/fork-read-fails"; init; code 1 && ! grep -q 'dev=' "$FAKE/log" && [ ! -e "$FAKE/tree-AGENTS.md" ]
+}
+t_init_never_shows_the_token_with_the_section() { init; code 0 && ! grep -q agent-token <<<"$OUT" && [ -e "$FAKE/tree-AGENTS.md" ]; }
+
+# ---------- init again: the section by a pull request ----------
+
+# second ARGS: a project that has the agent, with no token asked and no token given.
+second() {
+  touch "$FAKE/main-sync-fork.yml" "$FAKE/main-upstream-pr.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
+  TOKEN_IN='' run init org/app "$@"
+}
+t_init_again_with_the_section_in_place_changes_nothing() {
+  fresh >"$FAKE/main-AGENTS.md"; second; code 0 && log_is "" && has "already works" && ! has "bot-flow-agents"
+}
+t_init_again_with_the_section_in_place_ignores_the_other_files() {
+  fresh >"$FAKE/main-AGENTS.md"; echo "other" >"$FAKE/main-CLAUDE.md"; second --yes
+  code 0 && log_is "" && has "already works"
+}
+t_init_again_with_no_section_shows_the_plan_and_needs_the_yes() {
+  second; code 1 && log_is "" && has "bot-flow-agents"
+}
+t_init_again_with_no_section_asks_for_no_token() {
+  second --yes; code 0 && logged "put AGENTS.md" && ! has "Token" && ! has "no token was given"
+}
+t_init_again_opens_a_pull_request_with_agents_md_and_claude_md() {
+  second --yes
+  code 0 && logged branch && logged "put AGENTS.md" && logged "put CLAUDE.md" && ! logged "put llms.txt" &&
+    [ "$(grep -c '^agents-pr' "$FAKE/log")" = 1 ] && has "https://github.com/org/app/pull/2" &&
+    fresh >"$FAKE/exp" && same "$FAKE/bot-flow-agents-AGENTS.md" "$FAKE/exp" &&
+    printf '@AGENTS.md\n' >"$FAKE/exp" && same "$FAKE/bot-flow-agents-CLAUDE.md" "$FAKE/exp"
+}
+t_init_again_adds_the_section_to_the_agents_md_of_the_project() {
+  printf '# My rules\n\nBe kind.' >"$FAKE/main-AGENTS.md"; second --yes
+  code 0 && added "$FAKE/main-AGENTS.md" >"$FAKE/exp" && same "$FAKE/bot-flow-agents-AGENTS.md" "$FAKE/exp"
+}
+t_init_again_replaces_an_old_section_and_keeps_the_text_after_it() {
+  printf 'intro\n\n<!-- bot-flow -->\nold words\n<!-- /bot-flow -->\n\nafter\n' >"$FAKE/main-AGENTS.md"; second --yes
+  code 0 && { printf 'intro\n\n'; sec; printf '\nafter\n'; } >"$FAKE/exp" &&
+    same "$FAKE/bot-flow-agents-AGENTS.md" "$FAKE/exp"
+}
+t_init_again_adds_the_section_to_llms_txt() {
+  printf '# App\n\n- [Guide](docs/guide.md): how to use it\n' >"$FAKE/main-llms.txt"; second --yes
+  code 0 && logged "put llms.txt" && llms_ok "$FAKE/bot-flow-agents-llms.txt" "$FAKE/main-llms.txt"
+}
+t_init_again_keeps_an_llms_txt_that_has_the_link() {
+  printf '# App\n\n- [AGENTS.md](AGENTS.md): rules\n' >"$FAKE/main-llms.txt"; second --yes
+  code 0 && logged "put AGENTS.md" && ! logged "put llms.txt"
+}
+t_init_again_keeps_a_claude_md_that_has_the_line() {
+  printf '@AGENTS.md\n' >"$FAKE/main-CLAUDE.md"; second --yes
+  code 0 && logged "put AGENTS.md" && ! logged "put CLAUDE.md" && ! has "NOTE: "
+}
+t_init_again_keeps_another_claude_md_and_tells_to_add_the_line() {
+  printf '# Claude\nBe brief.\n' >"$FAKE/main-CLAUDE.md"; second --yes
+  code 0 && logged "put AGENTS.md" && ! logged "put CLAUDE.md" && has "NOTE:" && has "@AGENTS.md"
+}
+t_init_again_with_an_open_pull_request_updates_its_branch() {
+  touch "$FAKE/agents-branch"; echo https://github.com/org/app/pull/2 >"$FAKE/agents-pr"
+  printf 'old\n' >"$FAKE/bot-flow-agents-AGENTS.md"; second --yes
+  code 0 && logged "put AGENTS.md sha=" && ! logged branch && ! logged agents-pr && has "https://github.com/org/app/pull/2" &&
+    fresh >"$FAKE/exp" && same "$FAKE/bot-flow-agents-AGENTS.md" "$FAKE/exp"
+}
+t_init_again_with_a_branch_and_no_pull_request_stops() {
+  touch "$FAKE/agents-branch"; second --yes; code 1 && has "bot-flow-agents" && log_is ""
+}
+t_init_again_stops_when_a_start_marker_has_no_end() {
+  printf 'x\n<!-- bot-flow -->\nhalf\n' >"$FAKE/main-AGENTS.md"; second --yes; code 1 && has "AGENTS.md" && log_is ""
+}
+t_init_again_stops_at_a_second_start_marker() {
+  { printf '<!-- bot-flow -->\nkeep me\n'; sec; } >"$FAKE/main-AGENTS.md"; second --yes; code 1 && has "AGENTS.md" && log_is ""
+}
+t_init_again_without_the_text_of_the_section_changes_nothing() {
+  # A write that fails must not send half a file.
+  mkdir "$FAKE/ext"; cp "$ROOT/gh-bot-flow" "$FAKE/ext/"; cp -r "$ROOT/templates" "$FAKE/ext/"
+  rm "$FAKE/ext/templates/agents-section.md"; printf '# Rules\n' >"$FAKE/main-AGENTS.md"
+  touch "$FAKE/main-sync-fork.yml" "$FAKE/main-upstream-pr.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
+  OUT=$("$FAKE/ext/gh-bot-flow" init org/app --yes 2>&1 </dev/null); CODE=$?
+  code 1 && has "AGENTS.md" && log_is ""
+}
+t_init_again_takes_a_section_at_the_end_with_no_final_newline() {
+  { printf '# Rules\n\n'; sec; } >"$FAKE/x"; printf %s "$(cat "$FAKE/x")" >"$FAKE/main-AGENTS.md"
+  second; code 0 && log_is "" && has "already works"
+}
+t_init_again_reads_the_default_branch_of_the_project() {
+  echo "org/app Organization false true trunk true true" >"$FAKE/info"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
+  touch "$FAKE/trunk-sync-fork.yml" "$FAKE/trunk-upstream-pr.yml"; sec >"$FAKE/trunk-AGENTS.md"
+  TOKEN_IN='' run init org/app; code 0 && log_is "" && has "already works"
+}
+t_init_again_gives_no_note_for_a_claude_md_that_is_agents_md() {
+  # GitHub answers a symbolic link with the text of its target.
+  printf '# Rules\n' | tee "$FAKE/main-AGENTS.md" >"$FAKE/main-CLAUDE.md"; second --yes
+  code 0 && logged "put AGENTS.md" && ! logged "put CLAUDE.md" && ! grep -q "NOTE:" <<<"$OUT"
+}
+t_init_again_keeps_an_llms_txt_with_a_dot_link() {
+  printf '# App\n\n- [Rules](./AGENTS.md): rules\n' >"$FAKE/main-llms.txt"; second --yes
+  code 0 && logged "put AGENTS.md" && ! logged "put llms.txt"
+}
+t_init_again_adds_the_final_newline_that_llms_txt_lacks() {
+  printf '# App\n\n- [Guide](docs/guide.md): how to use it' >"$FAKE/main-llms.txt"; second --yes
+  code 0 && [ "$(sed -n 3,5p "$FAKE/bot-flow-agents-llms.txt")" = "- [Guide](docs/guide.md): how to use it
+
+## For agents" ]
+}
+t_init_again_notes_a_claude_md_that_only_names_agents_md() {
+  printf 'See AGENTS.md.\n' >"$FAKE/main-CLAUDE.md"; second --yes; code 0 && has "NOTE:" && has "@AGENTS.md"
+}
+t_init_shows_each_file_before_the_yes() {
+  printf '# App\n' >"$FAKE/main-llms.txt"; TOKEN_IN=agent-token run init org/app
+  code 1 && log_is "" && has "AGENTS.md CLAUDE.md llms.txt"
+}
+t_init_stops_at_a_wrong_agents_md_before_the_fork_is_made() {
+  printf '<!-- bot-flow -->\nhalf\n' >"$FAKE/main-AGENTS.md"; init; code 1 && has "AGENTS.md" && log_is ""
+}
+t_init_again_with_a_new_token_does_not_open_the_pull_request() {
+  touch "$FAKE/main-sync-fork.yml" "$FAKE/main-upstream-pr.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
+  echo triage >"$FAKE/role"; echo "bob/app org/app" >"$FAKE/fork"; echo work >"$FAKE/dev"
+  init --new-token; code 0 && log_is "actions secret-fork secret-project "
+}
 
 # ---------- import ----------
 
@@ -244,6 +456,7 @@ working() {
     echo "success 2026-05-02T10:00:00Z https://github.com/run/$f" >"$FAKE/run-$f"
   done
   cp "$ROOT/templates/check.yml" "$FAKE/main-check.yml"
+  fresh >"$FAKE/main-AGENTS.md"
   printf '%s\n' "FORK_SYNC_TOKEN 2026-05-01T10:00:00Z" "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"
   echo "v$(cat "$ROOT/VERSION")" >"$FAKE/latest"
   echo bob/app >"$FAKE/agent-fork"; echo true >"$FAKE/fork-admin"; echo triage >"$FAKE/role"
@@ -295,6 +508,29 @@ t_check_of_the_fork_goes_to_the_project() { working; run check bob/app; code 0 &
 t_check_does_not_take_a_network_failure_for_a_problem() {
   working; touch "$FAKE/offline"; check 1 "could not read" && ! grep -q "FAIL" <<<"$OUT"
 }
+t_check_says_that_agents_md_tells_how_a_change_gets_in() {
+  working; check 0 "AGENTS.md tells how a change gets in"
+}
+t_check_notes_an_agents_md_without_the_section() {
+  working; echo "# Rules" >"$FAKE/main-AGENTS.md"
+  check 0 "note  AGENTS.md does not have the current section on how a change gets in" && has "To add it: gh bot-flow init org/app" &&
+    ! grep -q FAIL <<<"$OUT"
+}
+t_check_notes_a_missing_agents_md() {
+  working; rm "$FAKE/main-AGENTS.md"; check 0 "AGENTS.md does not have the current section on how a change gets in" && has "To add it: gh bot-flow init org/app"
+}
+t_check_notes_an_outdated_section() {
+  working; printf '# Rules\n\n<!-- bot-flow -->\nold words\n<!-- /bot-flow -->\n' >"$FAKE/main-AGENTS.md"
+  check 0 "AGENTS.md does not have the current section on how a change gets in"
+}
+t_check_accepts_text_around_the_section() {
+  working; { printf 'intro\n\n'; sec; printf '\nafter\n'; } >"$FAKE/main-AGENTS.md"
+  check 0 "AGENTS.md tells how a change gets in"
+}
+t_check_says_nothing_of_agents_md_when_a_workflow_file_is_missing() {
+  working; rm "$FAKE/main-upstream-pr.yml"; check 1 "upstream-pr.yml is missing" && ! grep -q "AGENTS.md" <<<"$OUT"
+}
+t_check_says_nothing_of_agents_md_without_bot_flow() { check 0 "To set it up" && ! grep -q "AGENTS.md" <<<"$OUT"; }
 t_check_help() { run check --help; code 0 && has "only reads"; }
 
 for t in $(declare -F | awk '$3 ~ /^t_/ { print $3 }'); do

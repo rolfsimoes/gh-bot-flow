@@ -844,13 +844,19 @@ check_repo() {
 }
 
 # repo_sample: a conforming repo in $T/repo: the callers of templates/workflows, check.yml, the template
-# dependabot.yml. Fails when a template is missing.
+# dependabot.yml, a root AGENTS.md with the section. Fails when a template is missing.
 repo_sample() {
   R=$T/repo
   mkdir -p "$R/.github/workflows" "$R/src"
   cp "${ALL_TPL[@]}" "$R/.github/workflows/" || return 1
   printf 'name: Check\n' >"$R/.github/workflows/check.yml"
   cp "$TDEP" "$R/.github/dependabot.yml"
+  # the root AGENTS.md holds the section of the template; a missing template gives a text that cannot match
+  {
+    printf '# Agent rules\n\n'
+    cat "$ROOT/templates/agents-section.md" 2>/dev/null ||
+      printf '<!-- bot-flow -->\nthe template is missing\n<!-- /bot-flow -->\n'
+  } >"$R/AGENTS.md"
   echo hi >"$R/README.md"
   echo x >"$R/src/app.py"
   git -C "$R" init -q

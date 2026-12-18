@@ -50,6 +50,9 @@ Let an agent work on a project, from its own GitHub account.
 The agent works in its own fork of the project, on the branch dev. Each push there opens or updates
 a pull request for you. The agent cannot write to your project.
 
+It also adds a short section to the AGENTS.md of the project, so the agent knows this. Run it again
+later in a project that has the agent, and it opens a pull request with that section, with no token.
+
 The project must be in a GitHub organization, since in a personal repository every collaborator can
 write. Creating an organization is free: https://github.com/account/organizations/new
 
@@ -132,14 +135,144 @@ callable_check() {
   grep -q workflow_call <<<"$text" && grep -Eq '^ +tree:' <<<"$text" && grep -Eq '^ +tag:' <<<"$text"
 }
 
-# put_file PATH FILE: adds the file to the branch, or replaces it there.
+# put_file PATH FILE BRANCH: adds the file to the branch, or replaces it there.
 put_file() {
   local sha args
-  args=(-f "message=Add $1" -f "branch=$BRANCH" -f "content=$(base64 <"$2" | tr -d '\n')")
-  if sha=$(gh api "repos/$REPO/contents/$1?ref=$BRANCH" --jq .sha 2>/dev/null); then
+  args=(-f "message=Add $1" -f "branch=$3" -f "content=$(base64 <"$2" | tr -d '\n')")
+  if sha=$(gh api "repos/$REPO/contents/$1?ref=$3" --jq .sha 2>/dev/null); then
     args+=(-f "sha=$sha")
   fi
   gh api -X PUT "repos/$REPO/contents/$1" "${args[@]}" --silent || die "could not add $1 to $REPO."
+}
+
+# make_branch BRANCH: makes the branch in the project from the default branch, unless it exists.
+make_branch() {
+  local base
+  if ! gh api "repos/$REPO/git/ref/heads/$1" --silent 2>/dev/null; then
+    base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) || die "$REPO has no commits yet."
+    gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/heads/$1" -f "sha=$base" --silent ||
+      die "could not create the branch $1 in $REPO."
+  fi
+}
+
+# branch_pr BRANCH TITLE BODY: prints the open pull request of the branch, and opens one if none.
+branch_pr() {
+  local pr
+  pr=$(gh pr list --repo "$REPO" --head "$1" --state open --json url --jq '.[0].url // ""') || return 1
+  if [ -z "$pr" ]; then
+    pr=$(gh pr create --repo "$REPO" --head "$1" --base "$DEFAULT" --title "$2" --body "$3") || return 1
+  fi
+  printf '%s\n' "$pr"
+}
+
+# The section of AGENTS.md. AG_FROM is fork (read as the agent, in FORK) or project (read as the user, in
+# REPO); AG_REF is the commit or branch to read, AG_NAME the repository named in messages. The new texts
+# are made in AGDIR.
+SECTION=$HERE/templates/agents-section.md
+AGDIR=''
+
+# agents_dir: makes the folder of the texts, removed when the command ends.
+agents_dir() {
+  [ -n "$AGDIR" ] || { AGDIR=$(mktemp -d) && trap 'rm -rf "$AGDIR"' EXIT; }
+}
+
+# fetch_old PATH OUT: reads the file of the project or the fork into OUT. A 404 is no file: returns 1.
+fetch_old() {
+  local err raw='Accept: application/vnd.github.raw'
+  if [ "$AG_FROM" = fork ]; then
+    err=$(as_agent api "repos/$FORK/contents/$1?ref=$AG_REF" -H "$raw" 2>&1 >"$2") && return 0
+  else
+    err=$(gh api "repos/$REPO/contents/$1?ref=$AG_REF" -H "$raw" 2>&1 >"$2") && return 0
+  fi
+  rm -f "$2"
+  case $err in *"HTTP 404"*) return 1 ;; esac
+  die "could not read $1 of $AG_NAME." "$err"
+}
+
+# agents_text OLD NEW: writes in NEW the AGENTS.md with the section. OLD may not exist. Returns 0 when
+# the text changes, 1 when the section is in place, 2 when a start marker has no end of its own, 3 when
+# NEW could not be written. Callers test the result, which turns set -e off here: so each write is tested.
+agents_text() {
+  local s e
+  if [ ! -f "$1" ]; then
+    { printf '# Agent rules\n\n' && cat "$SECTION"; } >"$2" || return 3
+    return 0
+  fi
+  read -r s e <<<"$(awk -v s='<!-- bot-flow -->' -v e='<!-- /bot-flow -->' \
+    'a == 0 && $0 == s { a = NR; next }
+     a > 0 && b == 0 && $0 == s { exit }
+     a > 0 && b == 0 && $0 == e { b = NR }
+     END { print a + 0, b + 0 }' "$1")"
+  if [ "$s" = 0 ]; then
+    {
+      cat "$1" && { [ -z "$(tail -c1 "$1")" ] || echo; } && { [ ! -s "$1" ] || echo; } && cat "$SECTION"
+    } >"$2" || return 3
+    return 0
+  fi
+  [ "$e" != 0 ] || return 2
+  # awk ends the last line of the file, as check-repo.sh does.
+  awk -v s="$s" -v e="$e" 'NR >= s && NR <= e' "$1" >"$2" || return 3
+  if cmp -s "$2" "$SECTION"; then return 1; fi
+  # head of macOS refuses to print 0 lines.
+  {
+    { [ "$s" = 1 ] || head -n "$((s - 1))" "$1"; } && cat "$SECTION" && tail -n +"$((e + 1))" "$1"
+  } >"$2" || return 3
+}
+
+# agents_stop CODE: ends the command when agents_text could not make the text.
+agents_stop() {
+  case $1 in
+    2) die "AGENTS.md of $AG_NAME has a line <!-- bot-flow --> without its line <!-- /bot-flow -->." \
+      "Add the end line, or delete the start line, then run this again." ;;
+    3) die "could not write the new AGENTS.md of $AG_NAME on this computer." ;;
+  esac
+}
+
+# agents_read: reads the old files and makes the new ones. Sets AG_CHANGE (AGENTS.md changes), AG_CLAUDE and
+# AG_LLMS (CLAUDE.md and llms.txt are written) and AG_NOTE (CLAUDE.md must get the line by hand).
+agents_read() {
+  local rc=0 old
+  AG_CHANGE=0 AG_CLAUDE=0 AG_LLMS=0 AG_NOTE=0
+  agents_dir
+  fetch_old AGENTS.md "$AGDIR/old-AGENTS.md" || true
+  agents_text "$AGDIR/old-AGENTS.md" "$AGDIR/new-AGENTS.md" || rc=$?
+  agents_stop "$rc"
+  [ "$rc" = 0 ] || return 0
+  AG_CHANGE=1
+  old=$AGDIR/old-CLAUDE.md
+  if fetch_old CLAUDE.md "$old"; then
+    # GitHub answers a symbolic link with the text of its target: then CLAUDE.md is AGENTS.md.
+    grep -Eq '^@AGENTS\.md[[:space:]]*$' "$old" || cmp -s "$old" "$AGDIR/old-AGENTS.md" || AG_NOTE=1
+  else
+    printf '@AGENTS.md\n' >"$AGDIR/new-CLAUDE.md"
+    AG_CLAUDE=1
+  fi
+  old=$AGDIR/old-llms.txt
+  if fetch_old llms.txt "$old" && ! grep -Eq '\]\((\./)?AGENTS\.md[)#]' "$old"; then
+    {
+      cat "$old"
+      [ -z "$(tail -c1 "$old")" ] || echo
+      printf '\n## For agents\n\n- [AGENTS.md](AGENTS.md): how a change gets in, and the rules for agents\n'
+    } >"$AGDIR/new-llms.txt"
+    AG_LLMS=1
+  fi
+}
+
+# agents_files: prints the names of the files that agents_read made.
+agents_files() {
+  [ "$AG_CHANGE" = 0 ] || echo AGENTS.md
+  [ "$AG_CLAUDE" = 0 ] || echo CLAUDE.md
+  [ "$AG_LLMS" = 0 ] || echo llms.txt
+}
+
+# agents_names: the same names, in one line.
+agents_names() { agents_files | tr '\n' ' ' | sed 's/ $//'; }
+
+# agents_note: CLAUDE.md of the project has no line that loads AGENTS.md.
+agents_note() {
+  [ "$AG_NOTE" = 0 ] || {
+    say "      NOTE: CLAUDE.md of $AG_NAME does not load AGENTS.md. Add the line @AGENTS.md to it."
+  }
 }
 
 # read_token: puts the typed token in TOKEN, without showing it.
@@ -236,7 +369,7 @@ read_project() {
 }
 
 mirror() {
-  local email visibility scopes secrets base pr
+  local email visibility scopes secrets pr
   local create=0 need_token=1 need_mirror=1 need_check=1
   # Look at everything first; change only after the yes.
   read_project mirror \
@@ -300,21 +433,13 @@ mirror() {
   [ "$need_token" = 0 ] || ask_token
 
   if [ $((need_mirror + need_check)) -gt 0 ]; then
-    if ! gh api "repos/$REPO/git/ref/heads/$BRANCH" --silent 2>/dev/null; then
-      base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) ||
-        die "$REPO has no commits yet."
-      gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/heads/$BRANCH" -f "sha=$base" --silent ||
-        die "could not create the branch $BRANCH in $REPO."
-    fi
-    [ "$need_mirror" = 0 ] || put_file .github/workflows/mirror.yml "$HERE/templates/workflows/mirror.yml"
-    [ "$need_check" = 0 ] || put_file .github/workflows/check.yml "$HERE/templates/check.yml"
-    pr=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json url --jq '.[0].url // ""')
-    if [ -z "$pr" ]; then
-      pr=$(gh pr create --repo "$REPO" --head "$BRANCH" --base "$DEFAULT" \
-        --title "Publish the releases in $PUBLIC" \
-        --body "Each version tag is published in https://github.com/$PUBLIC, after check.yml passes.") ||
-        die "could not open the pull request in $REPO."
-    fi
+    make_branch "$BRANCH"
+    [ "$need_mirror" = 0 ] ||
+      put_file .github/workflows/mirror.yml "$HERE/templates/workflows/mirror.yml" "$BRANCH"
+    [ "$need_check" = 0 ] || put_file .github/workflows/check.yml "$HERE/templates/check.yml" "$BRANCH"
+    pr=$(branch_pr "$BRANCH" "Publish the releases in $PUBLIC" \
+      "Each version tag is published in https://github.com/$PUBLIC, after check.yml passes.") ||
+      die "could not open the pull request in $REPO."
     ok "the pull request is open"
     say
     say "Accept it, and the mirror is on:"
@@ -401,8 +526,16 @@ fork_dev() {
     --jq '.[] | select(.ref == "refs/heads/dev") | .object.sha'
 }
 
-# add_files: puts the two workflow files on dev, in one commit on top of what is there. Nothing is
-# forced. Without dev, it starts from the project.
+# tree_add TREE PATH FILE: prints the tree that has the file. One file in each call: gh sends every -f
+# before the -F, so two files would be mixed.
+tree_add() {
+  as_agent api -X POST "repos/$FORK/git/trees" -f "base_tree=$1" \
+    -f "tree[][path]=$2" -f 'tree[][mode]=100644' -f 'tree[][type]=blob' \
+    -F "tree[][content]=@$3" --jq .sha
+}
+
+# add_files: puts the two workflow files and the section of AGENTS.md on dev, in one commit on top of what
+# is there. Nothing is forced. Without dev, it starts from the project.
 add_files() {
   local dir=$HERE/templates/workflows base dev parent old tree commit file
   base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) || die "$REPO has no commits yet."
@@ -413,11 +546,14 @@ add_files() {
   if [ "$NEED_FILES" = 1 ]; then
     old=$(as_agent api "repos/$FORK/git/commits/$parent" --jq .tree.sha) || die "could not read $FORK."
     tree=$old
-    # One file in each call: gh sends every -f before the -F, so two files would be mixed.
+    AG_FROM=fork AG_REF=$parent AG_NAME=$FORK
+    agents_read
     for file in sync-fork.yml upstream-pr.yml; do
-      tree=$(as_agent api -X POST "repos/$FORK/git/trees" -f "base_tree=$tree" \
-        -f "tree[][path]=.github/workflows/$file" -f 'tree[][mode]=100644' -f 'tree[][type]=blob' \
-        -F "tree[][content]=@$dir/$file" --jq .sha) || die "could not add the workflow files to $FORK."
+      tree=$(tree_add "$tree" ".github/workflows/$file" "$dir/$file") ||
+        die "could not add the workflow files to $FORK."
+    done
+    for file in $(agents_files); do
+      tree=$(tree_add "$tree" "$file" "$AGDIR/new-$file") || die "could not add $file to $FORK."
     done
     if [ "$tree" != "$old" ]; then
       commit=$(as_agent api -X POST "repos/$FORK/git/commits" -f "message=Add the bot-flow workflows" \
@@ -433,6 +569,62 @@ add_files() {
       die "could not update the branch dev of $FORK."
   fi
   ok "the branch dev of $FORK is ready"
+}
+
+# agents_plan: before the yes: reads the files of dev of the fork, or of the project when there is no fork
+# yet, so a wrong AGENTS.md ends the command before any change. add_files reads them again.
+agents_plan() {
+  local dev base
+  if [ "$HAVE_FORK" = 1 ]; then
+    dev=$(fork_dev) || die "could not read the branch dev of $FORK."
+    base=$dev
+    [ -n "$base" ] || base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) ||
+      die "$REPO has no commits yet."
+    AG_FROM=fork AG_REF=$base AG_NAME=$FORK
+  else
+    AG_FROM=project AG_REF=$DEFAULT AG_NAME=$REPO
+  fi
+  agents_read
+  if [ "$AG_CHANGE" = 0 ]; then
+    ok "AGENTS.md tells how a change gets in"
+  else
+    say "  - in the same pull request, tell the agent how a change gets in: $(agents_names)"
+    agents_note
+  fi
+}
+
+# agents_again: the agent works already. If AGENTS.md lacks the section, a pull request adds it, from the
+# user account, with no token.
+agents_again() {
+  local branch=bot-flow-agents pr file
+  AG_FROM=project AG_REF=$DEFAULT AG_NAME=$REPO
+  agents_read
+  if [ "$AG_CHANGE" = 0 ]; then
+    ok "an agent already works on $REPO"
+    say "      To replace its token: gh bot-flow init $REPO --new-token"
+    return 0
+  fi
+  if gh api "repos/$REPO/git/ref/heads/$branch" --silent 2>/dev/null; then
+    pr=$(gh pr list --repo "$REPO" --head "$branch" --state open --json url --jq '.[0].url // ""') ||
+      die "could not read the pull requests of $REPO."
+    [ -n "$pr" ] || die "the branch $branch exists in $REPO, with no open pull request." \
+      "Delete it at https://github.com/$REPO/branches, then run this again."
+  fi
+  say "An agent works on $REPO. AGENTS.md does not have the current section on how a change gets in."
+  say
+  say "  - open a pull request in $REPO, from the branch $branch, with: $(agents_names)"
+  agents_note
+  say
+  confirm "Go on?"
+  make_branch "$branch"
+  for file in $(agents_files); do put_file "$file" "$AGDIR/new-$file" "$branch"; done
+  pr=$(branch_pr "$branch" "Tell agents how a change gets in" \
+    "Adds a short section to AGENTS.md. After it, agents know that they work on dev of the fork.") ||
+    die "could not open the pull request in $REPO."
+  ok "the pull request is open"
+  say
+  say "Accept it, and the agents know how a change gets in:"
+  say "  $pr"
 }
 
 # open_pr: prints the pull request of dev. The new workflow may open it first.
@@ -461,8 +653,7 @@ init() {
     NEED_FILES=0
   fi
   if [ "$NEED_FILES" = 0 ] && [ "$NEW_TOKEN" = 0 ] && grep -qx FORK_SYNC_TOKEN <<<"$secrets"; then
-    ok "an agent already works on $REPO"
-    say "      To replace its token: gh bot-flow init $REPO --new-token"
+    agents_again
     return 0
   fi
 
@@ -498,7 +689,10 @@ init() {
   [ "$allow" = 0 ] || say "  - allow forks of $REPO, only for those who can read it"
   if [ "$HAVE_FORK" = 1 ]; then ok "$FORK exists"; else say "  - create the fork $FORK"; fi
   say "  - save the token in $FORK and in $REPO"
-  [ "$NEED_FILES" = 0 ] || say "  - open a pull request in $REPO with the workflow files"
+  if [ "$NEED_FILES" = 1 ]; then
+    say "  - open a pull request in $REPO with the workflow files"
+    agents_plan
+  fi
   say
   confirm "Go on?"
 
@@ -741,6 +935,22 @@ check_version() {
     "update it, see: https://github.com/$SOURCE/blob/main/docs/reference.md#updates"
 }
 
+# check_agents_md: AGENTS.md of the project holds the section. A note, never a problem.
+check_agents_md() {
+  local rc=0
+  AG_FROM=project AG_REF=$DEFAULT AG_NAME=$REPO
+  agents_dir
+  fetch_old AGENTS.md "$AGDIR/old-AGENTS.md" || true
+  agents_text "$AGDIR/old-AGENTS.md" "$AGDIR/new-AGENTS.md" || rc=$?
+  [ "$rc" != 3 ] || agents_stop "$rc"
+  if [ "$rc" = 1 ]; then
+    good "AGENTS.md tells how a change gets in"
+  else
+    note "AGENTS.md does not have the current section on how a change gets in" \
+      "To add it: gh bot-flow init $REPO"
+  fi
+}
+
 # saved NAME: when the secret was saved, from SECRETS, or nothing.
 saved() { sed -n "s/^$1 //p" <<<"$SECRETS"; }
 
@@ -755,6 +965,7 @@ check_agent() {
   fi
   if [ "$HAS_SYNC$HAS_PR" = 11 ]; then
     good "the workflow files are in place"
+    check_agents_md
   else
     bad "sync-fork.yml or upstream-pr.yml is missing" "Run: gh bot-flow init $REPO"
   fi

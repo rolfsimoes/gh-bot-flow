@@ -51,11 +51,15 @@ case $all in
   "api repos/ana/app --jq "*) has public && cat "$FAKE/public" || no "Not Found" 404 ;;
   "api repos/ana/app/commits?per_page=1 "*) has files || no "Git Repository is empty." 409 ;;
   "api repos/org/app/contents/"*)
-    f=${2#repos/org/app/contents/.github/workflows/}; f=${f%%\?*}; ref=${2##*=}
+    f=${2#repos/org/app/contents/}; f=${f%%\?*}; ref=${2##*=}
+    # a file outside .github/workflows (AGENTS.md, CLAUDE.md, llms.txt) is read with the login of the user
+    case $f in .github/workflows/*) f=${f#.github/workflows/} ;; *.yml) no "Not Found" 404 ;; *) mine ;; esac
     has "$ref-$f" || no "Not Found" 404
     case $all in *vnd.github.raw*) cat "$FAKE/$ref-$f" ;; *) echo sha-of-file ;; esac ;;
   "api -X PUT repos/org/app/contents/"*)
-    f=${4##*/}; for a in "$@"; do case $a in content=*) printf %s "${a#content=}" | base64 -d >"$FAKE/bot-flow-mirror-$f" ;; esac; done
+    mine; f=${4##*/}; br=bot-flow-mirror
+    for a in "$@"; do case $a in branch=*) br=${a#branch=} ;; esac; done
+    for a in "$@"; do case $a in content=*) printf %s "${a#content=}" | base64 -d >"$FAKE/$br-$f" ;; esac; done
     log "put $f $(grep -o 'sha=[^ ]*' <<<"$all" || true)" ;;
   "secret list "*) cat "$FAKE/secrets" ;;
   "secret set MIRROR_TOKEN --repo org/app") cat >"$FAKE/saved"; echo MIRROR_TOKEN >>"$FAKE/secrets"; log "secret" ;;
@@ -63,6 +67,11 @@ case $all in
   "repo create ana/app --public") echo public >"$FAKE/public"; log "create" ;;
   "api repos/org/app/git/ref/heads/bot-flow-mirror --silent") has branch || no "Not Found" 404 ;;
   "api repos/org/app/git/ref/heads/main --jq .object.sha") echo abc ;;
+  # the branch and the pull request of the AGENTS.md section, made with the login of the user
+  "api repos/org/app/git/ref/heads/bot-flow-agents --silent") mine; has agents-branch || no "Not Found" 404 ;;
+  "api -X POST repos/org/app/git/refs -f ref=refs/heads/bot-flow-agents -f sha=abc --silent") mine; touch "$FAKE/agents-branch"; log "branch" ;;
+  "pr list "*"--head bot-flow-agents "*) mine; has agents-pr && cat "$FAKE/agents-pr" || echo ;;
+  "pr create "*"--head bot-flow-agents "*) mine; echo https://github.com/org/app/pull/2 | tee "$FAKE/agents-pr"; log "agents-pr" ;;
   "api -X POST repos/org/app/git/refs -f ref=refs/heads/bot-flow-mirror -f sha=abc --silent") touch "$FAKE/branch"; log "branch" ;;
   "secret set FORK_SYNC_TOKEN --repo org/app") mine; cat >"$FAKE/saved-project"; log "secret-project" ;;
   "secret set UPSTREAM_PR_TOKEN --repo bob/app") agent; cat >"$FAKE/saved-fork"; log "secret-fork" ;;
@@ -78,8 +87,19 @@ case $all in
   "api -X PATCH repos/bob/app/git/refs/heads/main -f sha=abc -F force=false --silent") agent; has diverged && no "not a fast forward" 422 || true ;;
   "api repos/bob/app/git/matching-refs/heads/dev "*) agent; has dev && cat "$FAKE/dev" || true ;;
   "api repos/bob/app/git/commits/"*) agent; has tree && cat "$FAKE/tree" || echo old-tree ;;
+  # the old text of a file of the fork, read with the token of the agent; the ref is kept in fork-reads
+  "api repos/bob/app/contents/"*) agent
+    p=${2#repos/bob/app/contents/}; r=${p##*ref=}; p=${p%%\?*}
+    echo "$p ref=$r" >>"$FAKE/fork-reads"
+    has fork-read-fails && no "Server Error" 500
+    has "fork-${p//\//_}" || no "Not Found" 404
+    cat "$FAKE/fork-${p//\//_}" ;;
   "api -X POST repos/bob/app/git/trees "*) agent
     [ "$(grep -o 'content' <<<"$all" | wc -l)" = 1 ] || no "Must supply either tree.sha or tree.content" 422
+    # the written content of each file is kept in tree-PATH (slashes become underscores)
+    tp='' tc=''
+    for a in "$@"; do case $a in 'tree[][path]='*) tp=${a#*=} ;; 'tree[][content]=@'*) tc=${a#*=@} ;; esac; done
+    [ -z "$tp" ] || [ -z "$tc" ] || cp "$tc" "$FAKE/tree-${tp//\//_}"
     echo new-tree ;;
   "api -X POST repos/bob/app/git/commits "*) agent; echo new-tree >"$FAKE/tree"; grep -o 'parents\[\]=[^ ]*' <<<"$all" >>"$FAKE/log"; echo new-commit ;;
   "api -X POST repos/bob/app/git/refs -f ref=refs/heads/dev -f sha="*) agent; a=${8#sha=}; echo "$a" >"$FAKE/dev"; log "dev=$a" ;;

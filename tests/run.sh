@@ -16,7 +16,7 @@ ensure_pyyaml || exit 1
 
 t_version_file_is_the_release_version() {
   setup
-  req eq "$VERSION" 0.23.0
+  req eq "$VERSION" 0.24.0
 }
 
 t_no_action_has_a_secret_or_a_credential_url_in_a_run_block_and_none_reads_secrets() {
@@ -512,6 +512,70 @@ t_check_repo_a_conforming_repo_passes_with_no_output() {
   req eq "$RC" 0 && req test ! -s "$T/out"
 }
 
+# agents_text: what a conforming root AGENTS.md holds.
+agents_text() {
+  printf '# Agent rules\n\n'
+  if [ -f "$ROOT/templates/agents-section.md" ]; then cat "$ROOT/templates/agents-section.md"
+  else printf '<!-- bot-flow -->\nthe template is missing\n<!-- /bot-flow -->\n'; fi
+}
+
+t_check_repo_a_missing_root_agents_md_fails_naming_the_section() {
+  setup
+  repo_sample || return 1
+  rm "$R/AGENTS.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" 'differs from bot-flow: AGENTS.md section'
+}
+
+t_check_repo_an_agents_md_with_no_section_fails_naming_the_section() {
+  setup
+  repo_sample || return 1
+  echo '# Agent rules' >"$R/AGENTS.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" 'differs from bot-flow: AGENTS.md section'
+}
+
+t_check_repo_a_section_that_differs_from_the_template_fails_naming_the_section() {
+  setup
+  repo_sample || return 1
+  printf '# Agent rules\n\n<!-- bot-flow -->\nold words\n<!-- /bot-flow -->\n' >"$R/AGENTS.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" 'differs from bot-flow: AGENTS.md section'
+}
+
+t_check_repo_a_section_with_no_end_marker_fails_naming_the_section() {
+  setup
+  repo_sample || return 1
+  printf '# Agent rules\n\n<!-- bot-flow -->\nhalf\n' >"$R/AGENTS.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" 'differs from bot-flow: AGENTS.md section'
+}
+
+t_check_repo_text_around_the_section_is_free() {
+  setup
+  repo_sample || return 1
+  { printf 'intro text\n\n'; agents_text; printf '\nmore text\n'; } >"$R/AGENTS.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_agents_section_template_has_the_markers_a_heading_and_items_and_no_version() {
+  setup
+  local f=$ROOT/templates/agents-section.md
+  req test -f "$f" || return 1
+  req eq "$(sed -n 1p "$f")" '<!-- bot-flow -->' \
+    && req eq "$(tail -n 1 "$f")" '<!-- /bot-flow -->' \
+    && req eq "$(grep -c 'bot-flow -->' "$f")" 2 \
+    && req grep -Fxq '## How a change gets in' "$f" \
+    && req test "$(grep -c '^- ' "$f")" -ge 2 \
+    && ! grep -Eq '[0-9]+\.[0-9]+\.[0-9]+|v[0-9]' "$f"
+}
+
 t_check_repo_a_workflow_copy_that_differs_fails_naming_it() {
   setup
   repo_sample || return 1
@@ -693,7 +757,6 @@ t_check_repo_skips_node_modules_and_dot_git() {
 t_check_repo_agent_files_at_the_root_are_allowed() {
   setup
   repo_sample || return 1
-  echo a >"$R/AGENTS.md"
   echo b >"$R/CLAUDE.md"
   echo c >"$R/llms.txt"
   repo_track
@@ -708,7 +771,6 @@ t_check_repo_agent_files_at_the_root_are_allowed() {
 t_check_repo_agent_files_at_the_root_do_not_hide_those_in_a_sub_folder() {
   setup
   repo_sample || return 1
-  echo a >"$R/AGENTS.md"
   echo b >"$R/CLAUDE.md"
   echo c >"$R/llms.txt"
   echo d >"$R/src/CLAUDE.md"
@@ -970,20 +1032,22 @@ t_prumo_yml_sets_up_r_and_its_dependencies_pinned_by_sha_only_for_r() {
   setup
   req test -f "$ACT_PF" || return 1
   need_pyyaml || return 1
-  req grep -Fq 'r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0' "$ACT_PF" \
-    || return 1
-  req grep -Fq \
-    'r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0' \
-    "$ACT_PF" || return 1
   req python3 -I -c 'import sys, yaml
 d = yaml.safe_load(open(sys.argv[1]))
 steps = d["runs"]["steps"]
-sha = "f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05"
+import re
+raw = open(sys.argv[1]).read()
 def pick(name):
-    return [s for s in steps if str(s.get("uses", "")) == "r-lib/actions/" + name + "@" + sha]
+    return [s for s in steps if str(s.get("uses", "")).startswith("r-lib/actions/" + name + "@")]
 a = pick("setup-r")
 b = pick("setup-r-dependencies")
 assert len(a) == 1 and len(b) == 1, (a, b)
+shas = set()
+for name in ("setup-r", "setup-r-dependencies"):
+    m = re.findall(r"uses:[ \t]*r-lib/actions/" + name + r"@([0-9a-f]{40}) # v[0-9]+\.[0-9]+\.[0-9]+[ \t]*$", raw, re.M)
+    assert len(m) == 1, (name, m)
+    shas.add(m[0])
+assert len(shas) == 1, shas
 w = b[0].get("with") or {}
 assert str(w.get("needs")) == "check", w
 assert str(w.get("extra-packages")) == "any::lintr, any::pkgload", w
@@ -1073,6 +1137,12 @@ t_check_repo_a_prumo_yml_with_the_old_push_trigger_differs_from_the_template() {
 t_run_sh_is_executable() {
   setup
   req test -x "$ROOT/tests/run.sh"
+}
+
+# AGENTS.md tells agents to run it directly: tests/check-repo.sh <repo>.
+t_check_repo_sh_is_executable() {
+  setup
+  req test -x "$ROOT/tests/check-repo.sh"
 }
 
 t_run_sh_runs_every_prumo_test_file() {

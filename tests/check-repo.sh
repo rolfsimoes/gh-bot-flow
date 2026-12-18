@@ -4,7 +4,8 @@
 # except for the bot-flow tag (rolfsimoes/gh-bot-flow/<path>@vX.Y.Z), with one tag
 # in all of them; .github/dependabot.yml equal to this repo's
 # templates/dependabot.yml; its own .github/workflows/check.yml (files on disk);
-# and no tracked agent files below its root (AGENTS.md, CLAUDE.md and llms.txt
+# a root AGENTS.md whose bot-flow section (from <!-- bot-flow --> to <!-- /bot-flow -->) is equal to
+# templates/agents-section.md; and no tracked agent files below its root (AGENTS.md, CLAUDE.md and llms.txt
 # are allowed at the root; node_modules is skipped).
 # Prints one line per problem and exits 1; prints nothing and exits 0 when all is
 # well; exits 2 on wrong usage.
@@ -59,6 +60,12 @@ if [ ! -f .github/dependabot.yml ]; then
   bad=1
 elif ! cmp -s "$ROOT/templates/dependabot.yml" .github/dependabot.yml; then
   echo "differs from bot-flow: .github/dependabot.yml"
+  bad=1
+fi
+
+if [ ! -f AGENTS.md ] || ! cmp -s <(awk -v s='<!-- bot-flow -->' -v e='<!-- /bot-flow -->' \
+  '$0 == s { p = 1 } p { print } p && $0 == e { exit }' AGENTS.md) "$ROOT/templates/agents-section.md"; then
+  echo "differs from bot-flow: AGENTS.md section"
   bad=1
 fi
 

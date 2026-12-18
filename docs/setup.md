@@ -58,6 +58,10 @@ In the fork, create the branch `dev` and add these two files, with the same name
 - [`upstream-pr.yml`](../templates/workflows/upstream-pr.yml)
 - [`sync-fork.yml`](../templates/workflows/sync-fork.yml)
 
+Add the section of [`agents-section.md`](../templates/agents-section.md) at the end of `AGENTS.md`, at the
+top of the project. If the project has no `AGENTS.md`, create it. A `CLAUDE.md` with the line
+`@AGENTS.md` makes Claude Code read the same file.
+
 Push `dev`. A minute later, your project has its first pull request from the agent. Accept it, and
 the flow is on.
 

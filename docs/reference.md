@@ -76,6 +76,8 @@ Each workflow is a short file in `.github/workflows/`:
 
 `init` adds the first two. `mirror` adds the other two.
 
+`init` also writes a section in `AGENTS.md`, the notes that the agent reads. The section sits between the lines `<!-- bot-flow -->` and `<!-- /bot-flow -->`. The command changes only what is between them; the rest of the file is the project's. When `init` writes the section, it also creates `AGENTS.md` or `CLAUDE.md` if the project has none, and adds a link to `AGENTS.md` in an `llms.txt` without one. A `CLAUDE.md` with other text is not changed; the command says what to add.
+
 ## The tokens
 
 | Secret | Saved in | Belongs to |
@@ -195,7 +197,7 @@ on:
 The workflow files call bot-flow by version:
 
 ```yaml
-uses: rolfsimoes/gh-bot-flow/sync-fork@v0.23.0
+uses: rolfsimoes/gh-bot-flow/sync-fork@v0.24.0
 ```
 
 Dependabot opens one pull request for all the action updates, and keeps at most one such pull request open. Add `.github/dependabot.yml`:
@@ -214,6 +216,8 @@ updates:
 ```
 
 A release that changes the files the workflows hold, like 0.23.0, does not come by Dependabot. It comes once, in one pull request that copies the changed files and moves the tag. A release that changes only the tag comes by Dependabot.
+
+A project that joined before 0.24.0 has no section in `AGENTS.md` yet. To add it, run `gh bot-flow init my-org/my-app` again, as yourself. It asks for no token. It shows which files it will change, asks, and opens one pull request, from the branch `bot-flow-agents`. The next time the text of the section changes, run it again.
 
 ## When something fails
 
