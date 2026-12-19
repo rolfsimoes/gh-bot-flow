@@ -407,13 +407,20 @@ case "${GH_TOKEN:-} $method $path" in
   "PUSH GET $refs/matching-refs/heads/"*)
     name=${path#"$refs/matching-refs/"}
     json=$(git -C "$REMOTE" for-each-ref --format='%(refname) %(objectname)' "refs/$name" \
-      | jq -R 'split(" ") | {ref: .[0], object: {sha: .[1]}}' | jq -s .) ;;
+      | jq -R 'split(" ") | {ref: .[0], object: {sha: .[1]}}' | jq -s .)
+    # STUB_DEV_PUSH: a push to dev that lands right after dev was read.
+    if [ "$name" = heads/dev ] && [ -n "${STUB_DEV_PUSH:-}" ]; then
+      git -C "$REMOTE" update-ref refs/heads/dev "$STUB_DEV_PUSH"
+    fi ;;
   "PUSH PATCH $refs/refs/heads/"*)
     ref=${path#"$refs/"}
     n=$(cat "$T_LAG" 2>/dev/null || echo 0)
     if [ "$n" -gt 0 ]; then
       echo $((n - 1)) >"$T_LAG"
       echo "gh: Object does not exist (HTTP 422)" >&2; exit 1
+    fi
+    if [ "$ref" = refs/heads/dev ] && [ -n "${STUB_DEV_ERR:-}" ]; then
+      echo "gh: $STUB_DEV_ERR" >&2; exit 1
     fi
     old=$(git -C "$REMOTE" rev-parse -q --verify "$ref") \
       || { echo "gh: Reference does not exist (HTTP 422)" >&2; exit 1; }

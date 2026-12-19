@@ -1,5 +1,5 @@
 name: Sync fork
-description: Moves a branch of the fork to the pushed commit, and resets a merged dev.
+description: Moves a branch of the fork to the pushed commit, and brings dev to it when no work is lost.
 
 # Only API calls, no checkout: a fork shares the commits of its upstream, so a
 # fork branch can point to a commit made upstream. When the fork token is
@@ -65,8 +65,8 @@ runs:
             [[ $err == *"Object does not exist"* ]] || break
             sleep 5
           done
-          echo "$err" >&2
           [[ $err != *"not a fast forward"* ]] || return 2
+          echo "$err" >&2
           return 1
         }
 
@@ -94,9 +94,14 @@ runs:
 
         [ "$BRANCH" = "$DEFAULT_BRANCH" ] || exit 0
 
-        # Reset dev when its last pull request was merged and nothing was pushed since.
+        # dev comes to the new commit in two cases: its last pull request was merged and nothing was
+        # pushed since (forced), or it has no commits of its own (not forced).
         dev_sha=$(branch_sha dev)
         [ -n "$dev_sha" ] || exit 0
+        if [ "$dev_sha" = "$SHA" ]; then
+          echo "dev is already at $DEFAULT_BRANCH ($SHA)."
+          exit 0
+        fi
         open=$(gh api "repos/$UPSTREAM/pulls?state=open&head=$owner:dev" --jq length)
         if [ "$open" != "0" ]; then
           echo "dev has an open pull request; left as is."
@@ -106,7 +111,17 @@ runs:
         last=$(gh api "repos/$UPSTREAM/pulls?$q" \
           --jq '.[0] | select(.merged_at != null) | .head.sha')
         if [ "$last" != "$dev_sha" ]; then
-          echo "dev is not the head of a merged pull request; left as is."
+          # The API refuses this update when dev has commits of its own, so none can be lost.
+          rc=0
+          move_branch dev false || rc=$?
+          if [ "$rc" = 2 ]; then
+            echo "dev has commits of its own; left as is."
+          elif [ "$rc" != 0 ]; then
+            echo "::error::Could not update $fork dev."
+            exit 1
+          else
+            echo "dev moved to $DEFAULT_BRANCH ($SHA)."
+          fi
           exit 0
         fi
         # Read dev again right before the forced update, to keep a push made meanwhile.

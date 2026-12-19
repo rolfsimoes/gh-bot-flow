@@ -59,7 +59,8 @@ Your project gets a pull request:
 You merge it. Squash is the usual choice: one pull request, one commit. Then the fork is updated:
 
 - `main` of the fork follows `main` of your project.
-- `dev` starts again from `main`.
+- `dev` starts again from `main`. When the pull request came from another branch, `dev` follows
+  `main` only if it has no commits of its own.
 
 `dev` is updated by force in two cases. After the merge, `dev` starts again from `main`. Before a
 pull request, when `dev` still holds commits that were accepted, `upstream-pr` puts only the new
@@ -203,7 +204,7 @@ on:
 The workflow files call bot-flow by version:
 
 ```yaml
-uses: rolfsimoes/gh-bot-flow/sync-fork@v0.25.0
+uses: rolfsimoes/gh-bot-flow/sync-fork@v0.25.1
 ```
 
 Dependabot opens one pull request for all the action updates, and keeps at most one such pull request open. Add `.github/dependabot.yml`:

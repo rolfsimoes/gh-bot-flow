@@ -16,7 +16,7 @@ ensure_pyyaml || exit 1
 
 t_version_file_is_the_release_version() {
   setup
-  req eq "$VERSION" 0.25.0
+  req eq "$VERSION" 0.25.1
 }
 
 t_no_action_has_a_secret_or_a_credential_url_in_a_run_block_and_none_reads_secrets() {
@@ -272,6 +272,7 @@ t_sync_fork_yml_the_only_forced_update_is_dev() {
   calls=$(run_blocks "$ACT_SF" | grep -E '^[[:space:]]+move_branch ' | sed 's/^ *//; s/ ||.*//')
   # shellcheck disable=SC2016
   req eq "$calls" 'move_branch "$BRANCH" false
+move_branch dev false
 move_branch dev true'
 }
 
