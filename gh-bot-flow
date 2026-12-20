@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # gh bot-flow: sets up bot-flow in a GitHub repository. Works with bash 3.2 or newer and gh.
 set -euo pipefail
+unset CDPATH
 
 SOURCE=rolfsimoes/gh-bot-flow
 BRANCH=bot-flow-mirror
@@ -153,6 +154,33 @@ make_branch() {
     gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/heads/$1" -f "sha=$base" --silent ||
       die "could not create the branch $1 in $REPO."
   fi
+}
+
+# old_branch BRANCH: true when the branch is what is left of an accepted pull request: it has no open
+# pull request, and its head is the head of a merged one. Sets HEAD to its head.
+old_branch() {
+  local list
+  HEAD=$(gh api "repos/$REPO/git/ref/heads/$1" --jq .object.sha 2>/dev/null) || return 1
+  list=$(gh pr list --repo "$REPO" --head "$1" --state open --json url --jq '.[0].url // ""') ||
+    die "could not read the pull requests of $REPO."
+  [ -z "$list" ] || return 1
+  list=$(gh api "repos/$REPO/pulls?state=closed&head=${REPO%%/*}:$1&per_page=100" \
+    --jq '.[] | "\(.head.sha) \(.merged_at // "")"') || die "could not read the pull requests of $REPO."
+  grep -q "^$HEAD [^ ]" <<<"$list"
+}
+
+# drop_branch BRANCH: deletes an old branch. It looks again, since the question may have waited long, and
+# GitHub deletes the branch only when its head is still the one that was read: no push is lost.
+drop_branch() {
+  local id query
+  # shellcheck disable=SC2016
+  query='mutation($id:ID!,$name:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){updateRefs(input:{repositoryId:$id,refUpdates:[{name:$name,beforeOid:$before,afterOid:$after}]}){clientMutationId}}'
+  old_branch "$1" || die "the branch $1 of $REPO changed just now." "Run this again."
+  id=$(gh api "repos/$REPO" --jq .node_id) || die "could not read $REPO."
+  gh api graphql -f "query=$query" -f "id=$id" -f "name=refs/heads/$1" -f "before=$HEAD" \
+    -f after=0000000000000000000000000000000000000000 --silent 2>/dev/null ||
+    die "the branch $1 of $REPO changed just now, or GitHub refused to delete it." \
+      "Look at https://github.com/$REPO/branches, then run this again."
 }
 
 # branch_pr BRANCH TITLE BODY: prints the open pull request of the branch, and opens one if none.
@@ -369,8 +397,8 @@ read_project() {
 }
 
 mirror() {
-  local email scopes secrets pr
-  local create=0 need_token=1 need_mirror=1 need_check=1
+  local email scopes secrets saved='' pr
+  local create=0 need_token=1 need_mirror=1 need_check=1 old=0
   # Look at everything first; change only after the yes.
   read_project mirror \
     "The public repository has the same name in your account, so the private one must be elsewhere." "$@"
@@ -384,11 +412,13 @@ mirror() {
   esac
 
   PUBLIC=$ME/${REPO#*/}
-  find_public
+  find_public || die "could not read $PUBLIC." "$REFUSED"
   case $VISIBILITY in public) ;; '') create=1 ;; *) die "$PUBLIC exists and is $VISIBILITY." ;; esac
-  secrets=$(gh secret list --repo "$REPO" --json name --jq '.[].name') ||
+  secrets=$(gh secret list --repo "$REPO" --json name,updatedAt --jq '.[] | "\(.name) \(.updatedAt)"') ||
     die "could not read the secrets of $REPO."
-  if [ "$NEW_TOKEN" = 0 ] && grep -qx MIRROR_TOKEN <<<"$secrets"; then need_token=0; fi
+  # A token that was saved before the public repository was made may not reach it.
+  saved=$(sed -n 's/^MIRROR_TOKEN //p' <<<"$secrets")
+  if [ "$NEW_TOKEN$create" = 00 ] && [ -n "$saved" ] && [[ ! $saved < $MADE ]]; then need_token=0; fi
   if has_file .github/workflows/mirror.yml; then need_mirror=0; fi
   if has_file .github/workflows/check.yml; then
     need_check=0
@@ -398,6 +428,8 @@ mirror() {
         "See an example: https://github.com/$SOURCE/blob/main/.github/workflows/check.yml"
     fi
   fi
+
+  if [ $((need_mirror + need_check)) -gt 0 ] && old_branch "$BRANCH"; then old=1; fi
 
   say "$REPO  ->  $PUBLIC"
   say
@@ -416,7 +448,15 @@ mirror() {
       say "      release. The old files stay in the history."
     fi
   fi
-  if [ "$need_token" = 1 ]; then say "  - save a token in $REPO"; else ok "the token is saved"; fi
+  if [ "$need_token" = 0 ]; then
+    ok "the token is saved"
+  else
+    say "  - save a token in $REPO"
+    if [ -n "$saved" ] && [ "$NEW_TOKEN" = 0 ]; then
+      say "      The saved one is older than $PUBLIC, and may not reach it."
+    fi
+  fi
+  [ "$old" = 0 ] || say "  - delete the old branch $BRANCH, already accepted"
   if [ $((need_mirror + need_check)) -gt 0 ]; then
     say "  - open a pull request in $REPO with the workflow files"
   else
@@ -436,6 +476,7 @@ mirror() {
   [ "$need_token" = 0 ] || ask_token
 
   if [ $((need_mirror + need_check)) -gt 0 ]; then
+    [ "$old" = 0 ] || drop_branch "$BRANCH"
     make_branch "$BRANCH"
     [ "$need_mirror" = 0 ] ||
       put_file .github/workflows/mirror.yml "$HERE/templates/workflows/mirror.yml" "$BRANCH"
@@ -452,16 +493,19 @@ mirror() {
   finish
 }
 
-# find_public: reads the repository $PUBLIC. VISIBILITY is empty when it does not exist. GitHub answers
+# find_public: reads the repository $PUBLIC. VISIBILITY is empty when it does not exist, and MADE is the
+# time it was made. GitHub answers
 # the old address of a moved repository with the new one: then $PUBLIC does not exist, and MOVED is
-# the repository that the address leads to.
+# the repository that the address leads to. Fails when GitHub refuses to show it; REFUSED is its answer.
 find_public() {
-  local info form='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+ (public|private|internal)$'
-  VISIBILITY='' MOVED=''
-  if ! info=$(gh api "repos/$PUBLIC" --jq '.full_name + " " + .visibility' 2>&1); then
-    case $info in *"HTTP 404"*) return 0 ;; *) die "could not read $PUBLIC." "$info" ;; esac
+  local info form='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+ (public|private|internal) [0-9TZ:-]+$'
+  VISIBILITY='' MOVED='' REFUSED='' MADE=''
+  if ! info=$(gh api "repos/$PUBLIC" --jq '.full_name + " " + .visibility + " " + .created_at' 2>&1); then
+    case $info in *"HTTP 404"*) return 0 ;; *"HTTP 403"*) REFUSED=$info; return 1 ;; *) die "could not read $PUBLIC." "$info" ;; esac
   fi
   [[ $info =~ $form ]] || die "could not read $PUBLIC." "$info"
+  MADE=${info##* }
+  info=${info% *}
   if [ "$(lower "${info% *}")" = "$(lower "$PUBLIC")" ]; then VISIBILITY=${info##* }; else MOVED=${info% *}; fi
 }
 
@@ -612,7 +656,7 @@ agents_plan() {
 # agents_again: the agent works already. If AGENTS.md lacks the section, a pull request adds it, from the
 # user account, with no token.
 agents_again() {
-  local branch=bot-flow-agents pr file
+  local branch=bot-flow-agents pr file old=0
   AG_FROM=project AG_REF=$DEFAULT AG_NAME=$REPO
   agents_read
   if [ "$AG_CHANGE" = 0 ]; then
@@ -620,7 +664,9 @@ agents_again() {
     say "      To replace its token: gh bot-flow init $REPO --new-token"
     return 0
   fi
-  if gh api "repos/$REPO/git/ref/heads/$branch" --silent 2>/dev/null; then
+  if old_branch "$branch"; then
+    old=1
+  elif gh api "repos/$REPO/git/ref/heads/$branch" --silent 2>/dev/null; then
     pr=$(gh pr list --repo "$REPO" --head "$branch" --state open --json url --jq '.[0].url // ""') ||
       die "could not read the pull requests of $REPO."
     [ -n "$pr" ] || die "the branch $branch exists in $REPO, with no open pull request." \
@@ -628,10 +674,12 @@ agents_again() {
   fi
   say "An agent works on $REPO. AGENTS.md does not have the current section on how a change gets in."
   say
+  [ "$old" = 0 ] || say "  - delete the old branch $branch, already accepted"
   say "  - open a pull request in $REPO, from the branch $branch, with: $(agents_names)"
   agents_note
   say
   confirm "Go on?"
+  [ "$old" = 0 ] || drop_branch "$branch"
   make_branch "$branch"
   for file in $(agents_files); do put_file "$file" "$AGDIR/new-$file" "$branch"; done
   pr=$(branch_pr "$branch" "Tell agents how a change gets in" \
@@ -794,7 +842,7 @@ import() {
     die "$link is not the public repository of $REPO." \
       "The public repository is that of the account in gh: $PUBLIC. If $link is yours, change to it: gh auth switch"
   fi
-  find_public
+  find_public || die "could not read $PUBLIC." "$REFUSED"
   [ -z "$MOVED" ] || die "$PUBLIC is the old address of $MOVED, and there is no public repository." \
     "To create it: gh bot-flow mirror $REPO"
   info=$(gh api "repos/$PUBLIC/pulls/$number" \
@@ -836,7 +884,16 @@ import() {
     quiet_git fetch -q --no-tags "https://github.com/$REPO.git" "+refs/heads/$branch:refs/before" ||
       die "could not download the branch $branch."
     tip=refs/before
-    old=$(quiet_git log -20 --format=%B refs/before | sed -n "s|^Contribution: $PUBLIC#$number \([0-9a-f]\{40\}\) by .*|\1|p" | head -n 1)
+    # The mark of the newest commit that has one for this pull request. In that commit it is the last one:
+    # the first line is the title, which someone else wrote. awk reads to the end, so that git does not
+    # stop half way.
+    old=$(quiet_git log --format='%x01%B' refs/before | awk -v mark="Contribution: $PUBLIC#$number " '
+      sub(/^\001/, "") && found != "" { done = 1 }
+      !done && index($0, mark) == 1 {
+        sha = substr($0, length(mark) + 1, 40)
+        if (length(sha) == 40 && sha !~ /[^0-9a-f]/ && substr($0, length(mark) + 41, 4) == " by ") found = sha
+      }
+      END { print found }')
     [ -n "$old" ] || die "$REPO has a branch $branch that this command did not make." "Rename or delete it."
     quiet_git cat-file -e "$old^{commit}" 2>/dev/null ||
       quiet_git fetch -q --no-tags "https://github.com/$PUBLIC.git" "$old" || die "could not download $old."
@@ -1090,13 +1147,18 @@ check_mirror() {
     "If the token expired: gh bot-flow mirror $REPO --new-token"
   [ "$ADMIN" = true ] || return 0
   PUBLIC=$ME/${REPO#*/}
-  find_public
-  if [ -z "$VISIBILITY" ]; then
+  if ! find_public; then
+    unseen "$PUBLIC: GitHub refused to show it"
+  elif [ -z "$VISIBILITY" ]; then
     bad "$PUBLIC does not exist" "Run: gh bot-flow mirror $REPO --new-token"
   elif [ "$VISIBILITY" != public ]; then
     bad "$PUBLIC is $VISIBILITY, not public" "Change it: https://github.com/$PUBLIC/settings"
   else
     good "$PUBLIC is public"
+    if [ -n "$token" ] && [[ $token < $MADE ]]; then
+      note "the token is older than $PUBLIC, and may not reach it" \
+        "To replace it: gh bot-flow mirror $REPO --new-token"
+    fi
     look "repos/$PUBLIC/releases?per_page=100" '[.[] | select(.draft) | .tag_name] | join(" ")' || GOT=''
     drafts=$GOT
     [ -z "$drafts" ] || note "a draft waits for you: $drafts" "Publish it: https://github.com/$PUBLIC/releases"

@@ -2,6 +2,7 @@
 # The tests of gh bot-flow, against the stand-in tests/fake/gh. No request reaches GitHub.
 # shellcheck disable=SC2001 # sed indents every line of the output
 set -uo pipefail
+unset CDPATH
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export PATH="$ROOT/tests/fake:$PATH"
 failed=0 count=0
@@ -82,7 +83,7 @@ t_a_refused_token_is_not_saved() {
 }
 t_an_empty_token_is_refused() { TOKEN_IN='' run mirror org/app --yes; code 1 && has "no token was given"; }
 t_new_token_replaces_the_saved_one() {
-  echo MIRROR_TOKEN >"$FAKE/secrets"; echo public >"$FAKE/public"; echo 422 >"$FAKE/refs"
+  echo "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"; echo public >"$FAKE/public"; echo 422 >"$FAKE/refs"
   echo x >"$FAKE/main-mirror.yml"; cp "$ROOT/templates/check.yml" "$FAKE/main-check.yml"
   run mirror org/app --yes --new-token; code 0 && log_is "secret "
 }
@@ -134,6 +135,67 @@ t_a_fork_is_refused() { echo "org/app Organization true true main true true" >"$
 t_an_administrator_is_needed() { echo "org/app Organization false false main true true" >"$FAKE/info"; refused "not an administrator"; }
 t_a_public_email_is_needed() { echo >"$FAKE/email"; refused "no public email"; }
 t_the_workflow_scope_is_needed() { echo "repo" >"$FAKE/scopes"; refused "gh auth refresh -s workflow"; }
+# A new public repository is not reached by a saved token: the token is asked for again.
+t_a_new_public_repository_asks_for_a_token_also_when_one_is_saved() {
+  echo "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"; run mirror org/app
+  code 1 && has "save a token in org/app" && log_is ""
+}
+t_a_new_public_repository_gets_a_new_token_when_one_is_saved() {
+  echo "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"; run mirror org/app --yes
+  code 0 && log_is "create secret branch put mirror.yml  put check.yml  pr " && [ "$(cat "$FAKE/saved")" = good-token ]
+}
+t_a_wrong_token_is_not_saved_for_a_new_public_repository_either() {
+  echo "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"; TOKEN_IN=weak-token run mirror org/app --yes
+  code 1 && has "cannot write to ana/app" && log_is "create " && [ ! -e "$FAKE/saved" ]
+}
+t_an_existing_public_repository_does_not_ask_for_a_saved_token() {
+  echo "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"; echo public >"$FAKE/public"
+  TOKEN_IN='' run mirror org/app --yes
+  code 0 && log_is "branch put mirror.yml  put check.yml  pr " && ! has "Token" && has "the token is saved"
+}
+# The first run made the public repository and then stopped at the token. The saved token is older.
+t_a_second_run_still_asks_for_the_token_that_the_first_one_did_not_get() {
+  echo "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"; TOKEN_IN=weak-token run mirror org/app --yes
+  code 1 || return 1
+  : >"$FAKE/log"; run mirror org/app --yes
+  code 0 && has "save a token in org/app" && has "older than ana/app" &&
+    log_is "secret branch put mirror.yml  put check.yml  pr " && [ "$(cat "$FAKE/saved")" = good-token ] || return 1
+  : >"$FAKE/log"; cp "$FAKE/bot-flow-mirror-mirror.yml" "$FAKE/main-mirror.yml"
+  cp "$FAKE/bot-flow-mirror-check.yml" "$FAKE/main-check.yml"
+  run mirror org/app; code 0 && log_is "" && has "the token is saved"
+}
+# mirror_ready: the public repository and the token are in place, so only the branch matters.
+mirror_ready() { echo public >"$FAKE/public"; echo "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"; }
+# old_branch NAME MARK: the branch exists, and its head is that of a merged pull request.
+old_branch() { touch "$FAKE/$2"; echo old1 >"$FAKE/head-$1"; echo "old1 2026-12-01T10:00:00Z" >"$FAKE/closed-$1"; }
+t_mirror_lists_the_old_branch_and_deletes_nothing_without_a_yes() {
+  mirror_ready; old_branch bot-flow-mirror branch; run mirror org/app
+  code 1 && has "  - delete the old branch bot-flow-mirror, already accepted" && log_is "" && [ -e "$FAKE/branch" ]
+}
+t_mirror_makes_the_old_branch_again_after_the_yes() {
+  mirror_ready; old_branch bot-flow-mirror branch; run mirror org/app --yes
+  code 0 && log_is "delete branch put mirror.yml  put check.yml  pr " && has "pull/1"
+}
+t_mirror_keeps_an_old_branch_that_moves_while_it_asks() {
+  mirror_ready; old_branch bot-flow-mirror branch; echo new1 >"$FAKE/head-bot-flow-mirror.next"
+  run mirror org/app --yes; code 1 && has "changed just now" && log_is "" && [ -e "$FAKE/branch" ]
+}
+t_mirror_keeps_an_old_branch_that_gets_a_push_at_the_deletion() {
+  mirror_ready; old_branch bot-flow-mirror branch; echo new1 >"$FAKE/late-push"
+  run mirror org/app --yes; code 1 && has "changed just now" && log_is "" && [ "$(cat "$FAKE/head-bot-flow-mirror")" = new1 ]
+}
+t_mirror_uses_a_branch_that_was_not_merged() {
+  mirror_ready; old_branch bot-flow-mirror branch; echo new1 >"$FAKE/head-bot-flow-mirror"; run mirror org/app --yes
+  code 0 && log_is "put mirror.yml  put check.yml  pr " && ! has "delete the old branch"
+}
+t_mirror_uses_a_branch_whose_pull_request_was_closed_not_merged() {
+  mirror_ready; old_branch bot-flow-mirror branch; echo "old1 " >"$FAKE/closed-bot-flow-mirror"; run mirror org/app --yes
+  code 0 && log_is "put mirror.yml  put check.yml  pr "
+}
+t_mirror_keeps_a_branch_with_an_open_pull_request() {
+  mirror_ready; old_branch bot-flow-mirror branch; echo https://github.com/org/app/pull/1 >"$FAKE/pr"
+  run mirror org/app --yes; code 0 && log_is "put mirror.yml  put check.yml  " && ! has "delete the old branch"
+}
 t_help_and_wrong_use() {
   run --help; code 0 && has "COMMANDS" || return 1
   run mirror --help; code 0 && has "FLAGS" || return 1
@@ -326,6 +388,32 @@ t_init_again_with_an_open_pull_request_updates_its_branch() {
 t_init_again_with_a_branch_and_no_pull_request_stops() {
   touch "$FAKE/agents-branch"; second --yes; code 1 && has "bot-flow-agents" && log_is ""
 }
+t_init_again_lists_the_old_branch_and_deletes_nothing_without_a_yes() {
+  old_branch bot-flow-agents agents-branch; second
+  code 1 && has "  - delete the old branch bot-flow-agents, already accepted" && log_is "" && [ -e "$FAKE/agents-branch" ]
+}
+t_init_again_makes_the_old_branch_again_after_the_yes() {
+  old_branch bot-flow-agents agents-branch; second --yes
+  code 0 && log_is "delete branch put AGENTS.md  put CLAUDE.md  agents-pr " && has "pull/2" &&
+    fresh >"$FAKE/exp" && same "$FAKE/bot-flow-agents-AGENTS.md" "$FAKE/exp"
+}
+t_init_again_stops_at_a_branch_that_was_not_merged() {
+  old_branch bot-flow-agents agents-branch; echo new1 >"$FAKE/head-bot-flow-agents"; second --yes
+  code 1 && has "the branch bot-flow-agents exists in org/app, with no open pull request" && log_is ""
+}
+t_init_again_stops_at_a_branch_whose_pull_request_was_closed_not_merged() {
+  old_branch bot-flow-agents agents-branch; echo "old1 " >"$FAKE/closed-bot-flow-agents"; second --yes
+  code 1 && has "the branch bot-flow-agents exists in org/app, with no open pull request" && log_is ""
+}
+t_init_again_stops_at_a_merged_pull_request_with_another_head() {
+  old_branch bot-flow-agents agents-branch; echo "other1 2026-12-01T10:00:00Z" >"$FAKE/closed-bot-flow-agents"; second --yes
+  code 1 && has "the branch bot-flow-agents exists in org/app, with no open pull request" && log_is ""
+}
+t_init_again_keeps_a_branch_with_an_open_pull_request() {
+  old_branch bot-flow-agents agents-branch; echo https://github.com/org/app/pull/2 >"$FAKE/agents-pr"
+  printf 'old\n' >"$FAKE/bot-flow-agents-AGENTS.md"; second --yes
+  code 0 && logged "put AGENTS.md sha=" && ! logged delete && ! has "delete the old branch"
+}
 t_init_again_stops_when_a_start_marker_has_no_end() {
   printf 'x\n<!-- bot-flow -->\nhalf\n' >"$FAKE/main-AGENTS.md"; second --yes; code 1 && has "AGENTS.md" && log_is ""
 }
@@ -444,6 +532,66 @@ t_import_does_not_read_a_moved_project_by_its_old_address() {
   outside; echo "org/app private" >"$FAKE/moved"; bring
   code 1 && has "ana/app is the old address of org/app" && log_is ""
 }
+# pile N: N more commits on top of contribution-7 in the project, none with a mark.
+pile() {
+  local p=$FAKE/pile i
+  [ -d "$p" ] || git clone -q -b contribution-7 "$FAKE/org.git" "$p"
+  for i in $(seq 1 "$1"); do
+    printf 'commit refs/heads/contribution-7\ncommitter Ana <ana@example.org> 1700000000 +0000\ndata 5\nwork\n'
+    [ "$i" != 1 ] || printf 'from refs/remotes/origin/contribution-7\n'
+    printf '\n'
+  done | git -C "$p" fast-import --quiet && git -C "$p" push -q origin contribution-7
+}
+# quote: a commit of someone, on top of contribution-7, that only quotes the mark of pull request 8.
+quote() {
+  [ -d "$FAKE/pile" ] || git clone -q -b contribution-7 "$FAKE/org.git" "$FAKE/pile"
+  git -C "$FAKE/pile" -c user.name=Eva -c user.email=eva@example.org commit -q --allow-empty \
+    -m "Look at this" -m "Contribution: ana/app#8 $(printf '%040d' 1) by eva" &&
+    git -C "$FAKE/pile" push -q origin contribution-7
+}
+accepted() { echo "open https://github.com/org/app/pull/1" >"$FAKE/org-pr"; : >"$FAKE/log"; }
+ahead() { [ "$(in_org rev-list --count main..contribution-7)" = "$1" ] || { echo "# ahead: $(in_org rev-list --count main..contribution-7), not $1"; return 1; }; }
+t_import_finds_a_mark_older_than_21_commits() {
+  outside; bring; accepted; pile 21; bring
+  code 0 && log_is "" && has "pull/1" && ahead 22
+}
+# The git config of the user can change how git reads a pattern.
+t_import_finds_its_mark_with_any_pattern_type_of_git() {
+  local kind
+  outside; bring; accepted
+  for kind in extended perl fixed; do
+    GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_2=grep.patternType GIT_CONFIG_VALUE_2=$kind \
+      GIT_CONFIG_KEY_3=grep.extendedRegexp GIT_CONFIG_VALUE_3=true bring
+    if ! { code 0 && log_is "" && has "pull/1"; }; then echo "# $kind"; return 1; fi
+  done
+}
+t_import_finds_a_mark_older_than_300_commits() {
+  outside; bring; accepted; pile 300; bring
+  code 0 && log_is "" && has "pull/1" && ahead 301
+}
+t_import_takes_the_newest_of_two_marks() {
+  outside; bring; propose six SIX; accepted; bring; pile 25; bring
+  code 0 && log_is "" && ahead 27
+}
+# The title of a public pull request is the first line of the commit, and anyone can write it.
+t_import_is_not_led_by_a_title_that_looks_like_a_mark() {
+  outside; echo "open main $HEAD7 eva 1 Contribution: ana/app#7 $(printf '%040d' 5) by eva" >"$FAKE/public-pr"
+  bring; code 0 || return 1
+  accepted; bring; code 0 && log_is "" && has "pull/1" && ahead 1
+}
+t_import_stops_at_a_long_branch_with_no_mark() {
+  outside; in_org branch contribution-7 main; pile 25; bring; code 1 && has "did not make" && log_is ""
+}
+t_import_does_not_count_a_commit_that_quotes_the_mark_of_another_number() {
+  outside; in_org branch contribution-7 main; quote; bring; code 1 && has "did not make" && log_is ""
+}
+t_import_goes_past_a_quoted_mark_to_its_own() {
+  outside; bring; accepted; quote; pile 21; bring
+  code 0 && log_is "" && ahead 23
+}
+t_import_stops_when_the_public_repository_is_refused() {
+  outside; touch "$FAKE/public-403"; bring; code 1 && has "could not read ana/app." && log_is ""
+}
 t_import_refuses_a_closed_pull_request() { outside; sed -i.bak 's/^open/closed/' "$FAKE/public-pr"; bring; code 1 && has "is closed"; }
 t_import_keeps_a_branch_it_did_not_make() {
   outside; in_org branch contribution-7 main; bring; code 1 && has "did not make" && log_is ""
@@ -535,7 +683,20 @@ t_check_finds_a_check_file_the_mirror_cannot_call() { working; echo "on: push" >
 t_check_finds_that_the_public_address_leads_to_a_moved_project() {
   working; echo "org/app private" >"$FAKE/moved"; check 1 "ana/app does not exist" && ! grep -q "is private" <<<"$OUT"
 }
+t_check_notes_a_token_older_than_the_public_repository() {
+  working; echo 2026-05-20T10:00:00Z >"$FAKE/public-made"
+  check 0 "the token is older than ana/app, and may not reach it" && has "gh bot-flow mirror org/app --new-token"
+}
 t_check_finds_a_missing_public_repository() { working; rm "$FAKE/public"; check 1 "ana/app does not exist"; }
+t_check_goes_on_when_the_public_repository_is_refused() {
+  working; touch "$FAKE/public-403"
+  check 0 "  ?     ana/app: GitHub refused to show it" && has "Lines with ?" && has "Version" &&
+    has "on the latest bot-flow" && ! grep -Eq '  FAIL  ' <<<"$OUT"
+}
+t_check_stops_at_a_network_failure_for_the_public_repository() {
+  working; touch "$FAKE/public-offline"
+  check 1 "could not read ana/app." && ! has "Version" && ! grep -q "FAIL" <<<"$OUT"
+}
 t_check_says_what_the_account_cannot_see() {
   working; echo "org/app Organization false false main true true" >"$FAKE/info"; rm "$FAKE/fork-admin"
   check 0 "only an administrator can see" && has "the fork bob/app: ana cannot see it" && has "Lines with ?"

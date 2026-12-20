@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Public checks for bot-flow: tests of the files the mirror keeps. No network.
 # The tests of the files the mirror leaves out are in .prumo/tests/test_flow.sh.
-# Prints "ok N - name" or "not ok N - name", then runs the prumo checks of tests/prumo;
-# exits 1 if any check fails.
+# Prints "ok N - name" or "not ok N - name"; exits 1 if any check fails. The rules of prumo are not
+# tested here: the release check calls the public action of prumo, and prumo tests its own rules.
 # The t_ functions are called by main in tests/lib.sh, which shellcheck does not follow here.
 # shellcheck disable=SC2317,SC2329
 set -u
@@ -12,11 +12,15 @@ set -u
 
 ensure_pyyaml || exit 1
 
+# The release tag of the public action of prumo that check.yml calls. It is read from the file, since
+# Dependabot moves it.
+PRUMO_TAG=$(sed -nE 's#^ *(- )?uses: rolfsimoes/prumo/check@(v[0-9]+\.[0-9]+\.[0-9]+)$#\2#p' "$CF")
+
 # ---------- all flow files ----------
 
 t_version_file_is_the_release_version() {
   setup
-  req eq "$VERSION" 0.25.2
+  req eq "$VERSION" 0.26.0
 }
 
 t_no_action_has_a_secret_or_a_credential_url_in_a_run_block_and_none_reads_secrets() {
@@ -165,37 +169,38 @@ assert "no package version" not in desc and "no mirror" not in desc, desc' "$CF"
     && req grep -Fq 'inputs.tag' "$CF"
 }
 
-t_check_yml_downloads_the_tree_artifact_or_checks_out_and_runs_make_check_and_the_prumo_checks() {
+t_check_yml_downloads_the_tree_artifact_or_checks_out_and_runs_make_check_and_then_the_prumo_action() {
   setup
   req test -f "$CF" || return 1
   req grep -Eq 'uses:[[:space:]]*actions/download-artifact@[0-9a-f]{40}' "$CF" \
     && req grep -Eq 'uses:[[:space:]]*actions/checkout@[0-9a-f]{40}' "$CF" \
+    && req grep -Eq 'uses:[[:space:]]*rolfsimoes/prumo/check@v[0-9]+\.[0-9]+\.[0-9]+[[:space:]]*$' "$CF" \
     && req grep -Fq 'tree.tar' "$CF" \
     && ! grep -Fq 'pip install' "$CF" \
     && ! grep -Fq 'is not v' "$CF" \
+    && ! grep -Fq 'tests/prumo' "$CF" \
     && run_blocks "$CF" | grep -Fq 'make check' \
-    && run_blocks "$CF" | grep -Fq 'tests/prumo/test_' \
     && req eq "$(top_permissions "$CF")" "contents:read"
 }
 
-# The prumo checks run in a step whose env has RELEASE_TAG from inputs.tag (R15 reads it).
-t_check_yml_runs_the_prumo_checks_with_release_tag_from_the_tag_input() {
+# The last step is the public action of prumo, by a release tag: the folder of the tree, the release
+# scope and the tag. It is no shell code any more, and it comes after make check.
+t_check_yml_runs_the_prumo_action_last_with_the_folder_the_release_scope_and_the_tag_input() {
   setup
   req test -f "$CF" || return 1
   need_pyyaml || return 1
-  # shellcheck disable=SC2016
-  req python3 -I -c 'import sys, re, yaml
-d = yaml.safe_load(open(sys.argv[1]))
-steps = d["jobs"]["check"]["steps"]
-mk = [s for s in steps if "make check" in str(s.get("run", ""))]
-pr = [s for s in steps if "tests/prumo/test_" in str(s.get("run", ""))]
-assert mk and pr, (len(mk), len(pr))
-for s in pr:
-    e = (s.get("env") or {}).get("RELEASE_TAG", "")
-    assert re.fullmatch(r"\$\{\{\s*inputs\.tag\s*\}\}", str(e)), e
-    assert "inputs.tree" not in str(s.get("if", "")), s.get("if")
-for s in mk:
-    assert "inputs.tree" not in str(s.get("if", "")), s.get("if")' "$CF"
+  req yaml_py "$CF" 'steps = d["jobs"]["check"]["steps"]
+mk = [i for i, s in enumerate(steps) if "make check" in str(s.get("run", ""))]
+pr = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("rolfsimoes/prumo/check@")]
+assert len(mk) == 1 and pr == [len(steps) - 1] and mk[0] < pr[0], (mk, pr)
+s = steps[pr[0]]
+assert s["uses"] == "rolfsimoes/prumo/check@" + sys.argv[3], s["uses"]
+want = {"dir": "\x24{{ env.CHECK_DIR }}", "release": True, "tag": "\x24{{ inputs.tag }}"}
+assert s["with"] == want, s["with"]
+assert not {"run", "env", "if", "continue-on-error"} & set(s), s
+assert "continue-on-error" not in d["jobs"]["check"], d["jobs"]["check"]
+assert "inputs.tree" not in str(steps[mk[0]].get("if", "")), steps[mk[0]]' "$PRUMO_TAG" \
+    && ! grep -Fq 'RELEASE_TAG' "$CF"
 }
 
 # test.yml is gone: the pull request runs the whole suite through prumo.yml and .prumo/check.
@@ -265,15 +270,18 @@ t_sync_fork_template_job_if_skips_a_branch_delete() {
   req eq "$(job_if_lines "$TWFDIR/sync-fork.yml" | grep -Fc '!github.event.deleted')" 1
 }
 
-t_sync_fork_yml_the_only_forced_update_is_dev() {
+t_sync_fork_yml_the_only_forced_update_is_the_guarded_one_of_dev() {
   setup
   local calls
   req test -f "$ACT_SF" || return 1
   calls=$(run_blocks "$ACT_SF" | grep -E '^[[:space:]]+move_branch ' | sed 's/^ *//; s/ ||.*//')
   # shellcheck disable=SC2016
-  req eq "$calls" 'move_branch "$BRANCH" false
-move_branch dev false
-move_branch dev true'
+  req eq "$calls" 'move_branch "$BRANCH"
+move_branch dev' || return 1
+  # The forced one names the commit that dev must still be at.
+  # shellcheck disable=SC2016
+  req eq "$(run_blocks "$ACT_SF" | grep -Eic 'force[^a-z]*true')" 1 \
+    && run_blocks "$ACT_SF" | grep -F 'force:true' | grep -Fq 'beforeOid:$before'
 }
 
 # One push has no lease: the plain one in the commands printed for a merge commit. It forces nothing.
@@ -371,64 +379,79 @@ t_mirror_yml_setup_git_and_fetch_lines_are_guarded() {
   req eq "$f" 0
 }
 
-t_check_yml_dry_run_a_tag_equal_to_v_and_the_version_runs_the_checks() {
+# prumo_step_line TAG: the line the dry run prints for the prumo step of check.yml (CHECK_WANT is the
+# folder the step must get).
+prumo_step_line() {
+  printf '[dry] uses rolfsimoes/prumo/check@%s with dir=%s release=true tag=%s' \
+    "$PRUMO_TAG" "$CHECK_WANT" "$1"
+}
+
+t_check_yml_dry_run_with_a_tree_runs_make_check_then_the_prumo_action_on_the_tree_folder() {
   dry_can_run || return 1
   check_dry 0.18.0 v0.18.0
-  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && ! grep -Fq 'does not match' "$T/out"
+  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" \
+    && req grep -Fxq "$(prumo_step_line v0.18.0)" "$T/out" \
+    && req test "$(grep -n 'make check' "$T/out" | head -n 1 | cut -d: -f1)" -lt \
+      "$(grep -n 'uses rolfsimoes/prumo/check@' "$T/out" | head -n 1 | cut -d: -f1)" \
+    && req eq "$CHECK_WANT" "$RT/check-tree"
 }
 
-t_check_yml_dry_run_a_tag_that_differs_from_the_version_fails() {
+# R15 is tested in prumo: here the tag goes to the action as it is, whatever the tree version.
+t_check_yml_dry_run_passes_the_tag_to_the_prumo_action_as_it_is() {
   dry_can_run || return 1
-  check_dry 0.18.0 v0.18.1
-  req test "$RC" -ne 0 && req grep -Fq 'R15: release tag v0.18.1 does not match version v0.18.0' "$T/out"
-}
-
-t_check_yml_dry_run_a_tag_older_than_the_version_fails() {
-  dry_can_run || return 1
-  check_dry 0.18.0 v0.17.0
-  req test "$RC" -ne 0 && req grep -Fq 'R15: release tag v0.17.0 does not match version v0.18.0' "$T/out"
-}
-
-t_check_yml_dry_run_a_tag_without_the_v_fails() {
-  dry_can_run || return 1
+  check_dry 0.18.0 v0.19.0
+  req eq "$RC" 0 && req grep -Fxq "$(prumo_step_line v0.19.0)" "$T/out" || return 1
   check_dry 0.18.0 0.18.0
-  req test "$RC" -ne 0 && req grep -Fq 'R15: release tag 0.18.0 does not match version v0.18.0' "$T/out"
+  req eq "$RC" 0 && req grep -Fxq "$(prumo_step_line 0.18.0)" "$T/out"
 }
 
-t_check_yml_dry_run_an_empty_tag_skips_the_rule() {
+t_check_yml_dry_run_an_empty_tag_gives_the_prumo_action_an_empty_tag() {
   dry_can_run || return 1
   check_dry 9.9.9 ''
-  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && req grep -Fq 'R15: skipped' "$T/out"
+  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" \
+    && req grep -Fxq "$(prumo_step_line '')" "$T/out"
 }
 
-t_check_yml_dry_run_a_checkout_without_a_tree_passes_with_the_right_tag() {
+t_check_yml_dry_run_a_checkout_without_a_tree_runs_the_prumo_action_on_the_work_tree() {
   dry_can_run || return 1
   check_dry 0.18.0 v0.18.0 checkout
-  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && ! grep -Fq 'does not match' "$T/out"
+  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" \
+    && req grep -Fxq "$(prumo_step_line v0.18.0)" "$T/out" \
+    && req eq "$CHECK_WANT" "$ORGW"
 }
 
-t_check_yml_dry_run_a_checkout_without_a_tree_fails_with_a_wrong_tag() {
+t_check_yml_dry_run_a_checkout_without_a_tree_and_an_empty_tag_gives_an_empty_tag() {
   dry_can_run || return 1
-  check_dry 0.18.0 v0.19.0 checkout
-  req test "$RC" -ne 0 && req grep -Fq 'R15: release tag v0.19.0 does not match version v0.18.0' "$T/out"
+  check_dry 0.18.0 '' checkout
+  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" \
+    && req grep -Fxq "$(prumo_step_line '')" "$T/out"
 }
 
 # On a GitHub runner, the outer GITHUB_WORKSPACE and CHECK_DIR point to the real checkout. The dry
-# run must use its own work tree, here with another VERSION, never the outer one.
-t_check_yml_dry_run_a_checkout_ignores_the_workspace_of_the_runner() {
+# run must use its own work tree, never the outer one: the prumo step gets the folder of the dry run.
+t_check_yml_dry_run_the_prumo_step_never_gets_the_workspace_of_the_runner() {
   dry_can_run || return 1
   local outer
   outer=$(mktemp -d)
   printf '9.9.9\n' >"$outer/VERSION"
   GITHUB_WORKSPACE=$outer CHECK_DIR=$outer check_dry 0.18.0 v0.18.0 checkout
+  if ! { req eq "$RC" 0 && req grep -Fxq "$(prumo_step_line v0.18.0)" "$T/out" \
+    && ! grep -Fq "dir=$outer" "$T/out"; }; then
+    rm -rf "$outer"
+    return 1
+  fi
+  GITHUB_WORKSPACE=$outer CHECK_DIR=$outer check_dry 0.18.0 v0.18.0
   rm -rf "$outer"
-  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && ! grep -Fq 'does not match' "$T/out"
+  req eq "$RC" 0 && req grep -Fxq "$(prumo_step_line v0.18.0)" "$T/out"
 }
 
-t_check_yml_dry_run_a_checkout_without_a_tree_and_an_empty_tag_skips_the_rule() {
+t_check_yml_dry_run_when_make_check_fails_the_prumo_action_does_not_run() {
   dry_can_run || return 1
-  check_dry 0.18.0 '' checkout
-  req eq "$RC" 0 && req grep -Fq 'make check' "$T/out" && req grep -Fq 'R15: skipped' "$T/out"
+  MAKE_FAILS=1 check_dry 0.18.0 v0.18.0
+  req test "$RC" -ne 0 && req grep -Fq 'make check' "$T/out" \
+    && ! grep -Fq 'uses rolfsimoes/prumo/check@' "$T/out" || return 1
+  MAKE_FAILS=1 check_dry 0.18.0 v0.18.0 checkout
+  req test "$RC" -ne 0 && ! grep -Fq 'uses rolfsimoes/prumo/check@' "$T/out"
 }
 
 t_the_reference_names_every_file_the_mirror_leaves_out() {
@@ -603,7 +626,7 @@ t_agents_section_template_has_the_markers_a_heading_and_items_and_no_version() {
 t_check_repo_a_workflow_copy_that_differs_fails_naming_it() {
   setup
   repo_sample || return 1
-  echo '# local change' >>"$R/.github/workflows/mirror.yml"
+  echo 'x-local: change' >>"$R/.github/workflows/mirror.yml"
   check_repo "$R"
   req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && req grep -Fq 'mirror.yml' "$T/out"
 }
@@ -709,7 +732,7 @@ t_check_repo_a_caller_with_a_changed_step_differs_even_at_a_newer_tag() {
   setup
   repo_sample || return 1
   repo_tag 0.19.3
-  echo '# local change' >>"$R/.github/workflows/upstream-pr.yml"
+  echo 'x-local: change' >>"$R/.github/workflows/upstream-pr.yml"
   check_repo "$R"
   req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 \
     && req grep -Fq 'differs from bot-flow: .github/workflows/upstream-pr.yml' "$T/out"
@@ -758,7 +781,7 @@ t_check_repo_prints_one_line_per_problem() {
   setup
   repo_sample || return 1
   rm "$R/.github/workflows/check.yml"
-  echo '# local change' >>"$R/.github/workflows/upstream-pr.yml"
+  echo 'x-local: change' >>"$R/.github/workflows/upstream-pr.yml"
   mkdir -p "$R/a"
   echo x >"$R/a/llms.txt"
   repo_track
@@ -1133,7 +1156,7 @@ t_check_repo_a_missing_prumo_yml_fails_naming_it() {
 t_check_repo_a_prumo_yml_that_differs_fails_naming_it() {
   setup
   repo_sample || return 1
-  echo '# local change' >>"$R/.github/workflows/prumo.yml"
+  echo 'x-local: change' >>"$R/.github/workflows/prumo.yml"
   check_repo "$R"
   req eq "$RC" 1 && req grep -Fq 'prumo.yml' "$T/out"
 }
@@ -1154,9 +1177,272 @@ t_check_repo_a_prumo_yml_with_the_old_push_trigger_differs_from_the_template() {
   req eq "$RC" 1 && req grep -Fq 'differs from bot-flow: .github/workflows/prumo.yml' "$T/out"
 }
 
+# ---------- prumo.yml with a .prumo.toml (the new model) ----------
+
+# shellcheck disable=SC2016
+NO_RULE_LINE='no prumo rule in the release: .github/workflows/check.yml must call rolfsimoes/prumo/check@vX.Y.Z, with release: true and tag: ${{ inputs.tag }}'
+OLD_CALLER_LINE='old prumo caller: .github/workflows/prumo.yml must call rolfsimoes/prumo/check@vX.Y.Z'
+
+t_check_repo_the_old_model_with_the_new_caller_still_differs_from_bot_flow() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  rm "$R/.prumo.toml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" 'differs from bot-flow: .github/workflows/prumo.yml'
+}
+
+t_check_repo_the_new_model_with_a_prumo_caller_passes_with_no_output() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_the_new_model_passes_with_another_prumo_version() {
+  setup
+  repo_sample || return 1
+  repo_new_model v0.99.1
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_the_new_model_passes_with_a_comment_after_the_tag() {
+  setup
+  repo_sample || return 1
+  repo_new_model v0.12.0 ' # v0.12.0'
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_the_new_model_does_not_need_the_caller_to_equal_the_template() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  printf '\n# prumo owns this file\n' >>"$R/.github/workflows/prumo.yml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_the_new_model_with_the_old_bot_flow_caller_fails_with_one_line() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  cp "$TWFDIR/prumo.yml" "$R/.github/workflows/prumo.yml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" "$OLD_CALLER_LINE"
+}
+
+t_check_repo_the_new_model_with_a_caller_of_both_actions_fails_with_one_line() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  cat >>"$R/.github/workflows/prumo.yml" <<'EOF'
+      - name: Old
+        uses: rolfsimoes/gh-bot-flow/prumo@v0.25.2
+EOF
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" "$OLD_CALLER_LINE"
+}
+
+t_check_repo_the_new_model_with_only_a_comment_that_names_the_action_fails_with_one_line() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  sed -i 's#^\( *\)uses: rolfsimoes/prumo/check@#\1\# uses: rolfsimoes/prumo/check@#' \
+    "$R/.github/workflows/prumo.yml"
+  req grep -Fq '# uses: rolfsimoes/prumo/check@v0.12.0' "$R/.github/workflows/prumo.yml" || return 1
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" "$OLD_CALLER_LINE"
+}
+
+t_check_repo_the_new_model_with_a_comment_and_the_old_call_fails_with_one_line() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  cp "$TWFDIR/prumo.yml" "$R/.github/workflows/prumo.yml"
+  sed -i '1s/.*/# call rolfsimoes\/prumo\/check@v0.12.0 instead/' "$R/.github/workflows/prumo.yml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" "$OLD_CALLER_LINE"
+}
+
+t_check_repo_the_new_model_with_a_missing_prumo_yml_says_missing() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  rm "$R/.github/workflows/prumo.yml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" 'missing: .github/workflows/prumo.yml'
+}
+
+t_check_repo_the_new_model_with_a_tag_that_is_not_a_release_fails_with_one_line() {
+  local tag
+  for tag in v0.12.0-rc1 v0.12.0.1 v0.12.0x v0 main; do
+    setup
+    repo_sample || return 1
+    repo_new_model "$tag"
+    check_repo "$R"
+    req eq "$RC" 1 && req eq "$(cat "$T/out")" "$OLD_CALLER_LINE" || return 1
+  done
+}
+
+t_check_repo_the_new_model_passes_with_a_quoted_call() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  sed -i 's#uses: \(rolfsimoes/prumo/check@v0.12.0\)#uses: "\1"#' "$R/.github/workflows/prumo.yml"
+  req grep -Fq '"rolfsimoes/prumo/check@v0.12.0"' "$R/.github/workflows/prumo.yml" || return 1
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+# The release check of the old model ran the copies of the rules. Without them it would be green with
+# no rule checked.
+t_check_repo_the_new_model_with_a_check_yml_that_does_not_call_prumo_fails_with_one_line() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  printf 'name: Check\n# uses: rolfsimoes/prumo/check@v0.12.0\n' >"$R/.github/workflows/check.yml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" \
+    "$NO_RULE_LINE"
+}
+
+# Without the release scope or the tag, the release would not compare the tag with the version.
+t_check_repo_the_new_model_needs_the_release_scope_and_the_tag_in_check_yml() {
+  local edit f=.github/workflows/check.yml
+  for edit in '/release: true/d' '/tag: /d' 's/release: true/release: false/' 's/tag: .*/tag:/' \
+    's/\( *\)release: true/\1# release: true/' 's/\( *\)tag: /\1# tag: /' 's/inputs.tag/inputs.tree/'; do
+    setup
+    repo_sample || return 1
+    repo_new_model
+    sed -i "$edit" "$R/$f"
+    repo_track
+    check_repo "$R"
+    if ! { req eq "$RC" 1 && req eq "$(cat "$T/out")" "$NO_RULE_LINE"; }; then
+      echo "# $edit" >&2
+      return 1
+    fi
+  done
+}
+
+# The two keys must be in the step that calls prumo, not in another one.
+t_check_repo_the_new_model_does_not_take_the_release_and_the_tag_of_another_step() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  # shellcheck disable=SC2016
+  printf '%s\n' 'jobs:' '  check:' '    steps:' '      - uses: rolfsimoes/prumo/check@v0.12.0' \
+    '      - uses: other/action##AT##v1.0.0' '        with:' '          release: true' \
+    '          tag: ${{ inputs.tag }}' >"$R/.github/workflows/check.yml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" "$NO_RULE_LINE"
+}
+
+t_check_repo_the_new_model_takes_the_keys_of_check_yml_in_any_order_and_quoted() {
+  setup
+  repo_sample || return 1
+  repo_new_model
+  # shellcheck disable=SC2016
+  printf '%s\n' 'jobs:' '  check:' '    steps:' '    - with:' '        tag: "${{inputs.tag}}"' \
+    "        release: 'true' # the release scope" '        dir: x' \
+    '      uses: "rolfsimoes/prumo/check@v0.12.0"' >"$R/.github/workflows/check.yml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_the_new_model_reads_the_steps_of_check_yml_in_any_form() {
+  local f=.github/workflows/check.yml
+  # shellcheck disable=SC2016
+  local good='      - uses: rolfsimoes/prumo/check@v0.12.0
+        with: {release: true, tag: "${{ inputs.tag }}"}
+@      -
+        name: Prumo
+        uses: rolfsimoes/prumo/check@v0.12.0
+        with:
+          dir: |
+            - a list line in a text
+          release: true
+          tag: ${{ inputs.tag }}'
+  # shellcheck disable=SC2016
+  local bad='      - uses: rolfsimoes/prumo/check@v0.12.0
+      -
+        uses: other/action##AT##v1.0.0
+        with:
+          release: true
+          tag: ${{ inputs.tag }}
+@      - uses: rolfsimoes/prumo/check@v0.12.0 # release: true
+        with: {tag: "${{ inputs.tag }}"}'
+  local text want
+  for want in 0 1; do
+    [ "$want" = 0 ] && text=$good || text=$bad
+    while IFS= read -r -d @ step || [ -n "$step" ]; do
+      setup
+      repo_sample || return 1
+      repo_new_model
+      printf 'jobs:\n  check:\n    steps:\n%s\n' "${step//\#\#AT\#\#/@}" >"$R/$f"
+      repo_track
+      check_repo "$R"
+      req eq "$RC" "$want" || { cat "$R/$f" >&2; return 1; }
+    done <<<"${text//check@v/check##AT##v}"
+  done
+}
+
+# A comment changes nothing in a caller, so a new text in the templates makes no project differ.
+t_check_repo_a_caller_with_other_comments_is_not_a_difference() {
+  setup
+  repo_sample || return 1
+  local f
+  for f in sync-fork.yml upstream-pr.yml mirror.yml prumo.yml; do
+    sed -i -e '3,12{/^#/d;}' -e '$a # a comment of the project\n\n  # another one' "$R/.github/workflows/$f"
+  done
+  repo_track
+  ! cmp -s "$TWFDIR/mirror.yml" "$R/.github/workflows/mirror.yml" || return 1
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_a_line_turned_into_a_comment_is_a_difference() {
+  setup
+  repo_sample || return 1
+  sed -i 's/^\( *\)uses: /\1# uses: /' "$R/.github/workflows/sync-fork.yml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" 'differs from bot-flow: .github/workflows/sync-fork.yml'
+}
+
+# ---------- the old action stops a project of the new model ----------
+
+STOP_LINE='::error::.prumo.toml needs the action of prumo. In .github/workflows/prumo.yml, write: uses: rolfsimoes/prumo/check@vX.Y.Z'
+
+t_prumo_yml_step_with_a_prumo_toml_and_no_prumo_folder_stops_with_the_new_caller_line() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  prumo_run n1 'printf "language = \"bash\"\n" >.prumo.toml'
+  req eq "$RC" 1 && req grep -Fq "$STOP_LINE" "$T/out" && ! grep -Fq 'not a prumo repo' "$T/out"
+}
+
+t_prumo_yml_step_with_a_prumo_toml_and_a_prumo_folder_stops_and_does_not_run_the_check() {
+  setup
+  req test -f "$ACT_PF" || return 1
+  prumo_run n2 'printf "language = \"bash\"\n" >.prumo.toml && mkdir .prumo && printf "#!/bin/sh\necho ran-check\nexit 0\n" >.prumo/check && chmod +x .prumo/check'
+  req eq "$RC" 1 && req grep -Fq "$STOP_LINE" "$T/out" && ! grep -Fq 'ran-check' "$T/out"
+}
+
 # ---------- prumo adoption, lib.sh, mirror tree ----------
 
-# run.sh runs every prumo test file of tests/prumo, outside the t_ functions.
 # .prumo/check runs tests/run.sh directly (prumo: "an executable"), and the mirror keeps the mode.
 t_run_sh_is_executable() {
   setup
@@ -1169,11 +1455,66 @@ t_check_repo_sh_is_executable() {
   req test -x "$ROOT/tests/check-repo.sh"
 }
 
-t_run_sh_runs_every_prumo_test_file() {
+# With CDPATH in the environment, `cd tests/..` can go to a folder of the same name somewhere else.
+t_every_script_that_looks_for_its_folder_drops_cdpath_first() {
   setup
-  req test -f "$ROOT/tests/run.sh" || return 1
+  local f
+  for f in gh-bot-flow tests/lib.sh tests/extension.sh tests/check-repo.sh; do
+    req test -n "$(grep -n 'cd .*dirname' "$ROOT/$f")" || return 1
+    req test "$(grep -n '^unset CDPATH$' "$ROOT/$f" | head -n 1 | cut -d: -f1)" -lt \
+      "$(grep -n 'cd .*dirname' "$ROOT/$f" | head -n 1 | cut -d: -f1)" || { echo "# $f" >&2; return 1; }
+  done
+}
+
+t_check_repo_finds_its_templates_with_a_cdpath_that_holds_another_tests_folder() {
+  setup
+  repo_sample || return 1
+  mkdir -p "$T/other/tests"
+  RC=0
+  (cd "$ROOT" && CDPATH=$T/other bash tests/check-repo.sh "$R") >"$T/out" 2>&1 || RC=$?
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_the_comment_of_the_mirror_caller_says_which_repos_have_the_version_rule() {
+  setup
+  local f
+  for f in "$MF" "$TWFDIR/mirror.yml"; do
+    [ -f "$f" ] || continue
+    ! tr '\n' ' ' <"$f" | sed 's/ # / /g' | grep -Fq 'The version step is checked on each pull request by prumo' \
+      || { echo "# $f" >&2; return 1; }
+    req grep -Fq 'prumo rule R16' "$f" || return 1
+  done
+}
+
+# The copies of the rules of prumo are gone: prumo runs from its public action.
+t_the_folder_tests_prumo_does_not_exist_and_run_sh_and_the_makefile_do_not_name_it() {
+  setup
+  req test ! -e "$ROOT/tests/prumo" || return 1
+  req test -f "$ROOT/Makefile" || return 1
+  ! grep -Fq 'tests/prumo' "$ROOT/Makefile" || { echo "# Makefile names tests/prumo" >&2; return 1; }
   awk '/^t_[a-z0-9_]*\(\) \{/ { skip = 1 } !skip { print } /^\}/ { skip = 0 }' "$ROOT/tests/run.sh" \
-    | grep -Fq 'tests/prumo/test_*.sh' || { echo "# run.sh does not run tests/prumo/test_*.sh" >&2; return 1; }
+    | grep -Fq 'tests/prumo' && { echo "# run.sh runs tests/prumo" >&2; return 1; }
+  return 0
+}
+
+# The phrase is written with a bracket so that this file does not hold it.
+t_no_file_of_the_public_tree_says_copied_from_prumo() {
+  setup
+  local p
+  tree_paths | mirror_dropped >"$T/dropped"
+  while IFS= read -r p; do
+    grep -Fxq -- "$p" "$T/dropped" && continue
+    if grep -Iq 'Copied from pru[m]o' "$ROOT/$p"; then
+      echo "# copied from prumo: $p" >&2
+      return 1
+    fi
+  done < <(tree_paths)
+}
+
+t_the_mirror_keeps_prumo_toml_and_drops_only_the_prumo_folder() {
+  setup
+  printf '%s\n' .prumo.toml .prumo/check .prumo/tests/test_flow.sh sub/.prumo.toml | mirror_dropped >"$T/dropped"
+  req eq "$(tr '\n' ' ' <"$T/dropped")" '.prumo/check .prumo/tests/test_flow.sh '
 }
 
 t_ensure_pyyaml_installs_a_pinned_pyyaml_when_the_import_fails() {
@@ -1217,7 +1558,7 @@ t_mirror_case_helper_agrees_with_the_loop_of_the_mirror_tree_action() {
   loop=$(run_blocks "$ACT_MT" | awk '/^[[:space:]]*while IFS= read -r -d .. path; do/ { on = 1 } on { print } /^[[:space:]]*done <"\$list"/ { exit }' | sed 's|^\([[:space:]]*done <"\$list"\).*|\1|')
   req test -n "$loop" || return 1
   { tree_paths; printf '%s\n' AGENTS.md sub/AGENTS.md sub/dir/CLAUDE.md llms.txt .prumo/check \
-      .prumo/tests/test_flow.sh .github/dependabot.yml .github/workflows/mirror.yml \
+      .prumo.toml .prumo/tests/test_flow.sh .github/dependabot.yml .github/workflows/mirror.yml \
       .github/workflows/check.yml sub/.github/workflows/mirror.yml prumo/action.yml; } >"$T/paths"
   tr '\n' '\0' <"$T/paths" >"$T/list"
   # the loop of the action, with its list and its output here
@@ -1253,10 +1594,4 @@ t_the_public_suite_passes_on_a_mirror_tree() {
 rc=0
 main "${BASH_SOURCE[0]}" || rc=1
 bash "$ROOT/tests/extension.sh" || rc=1
-for prumo_test in "$ROOT"/tests/prumo/test_*.sh; do
-  if ! bash "$prumo_test"; then
-    echo "not ok - $prumo_test"
-    rc=1
-  fi
-done
 exit "$rc"

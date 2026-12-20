@@ -23,6 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Run the prumo checks
-        uses: rolfsimoes/gh-bot-flow/prumo@v0.25.2
+        uses: rolfsimoes/gh-bot-flow/prumo@v0.26.0
         with:
           base-sha: ${{ github.event.pull_request.base.sha }}

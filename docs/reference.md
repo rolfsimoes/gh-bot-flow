@@ -53,8 +53,10 @@ Your project gets a pull request:
 | | |
 |---|---|
 | Title | `Fix the login page`, from the last commit |
-| Text | the list of commits |
+| Text | the list of commits, without the merges |
 | Reviewer | whoever merged the last pull request |
+
+The title and the text follow the next pushes, until someone changes them.
 
 You merge it. Squash is the usual choice: one pull request, one commit. Then the fork is updated:
 
@@ -204,7 +206,7 @@ on:
 The workflow files call bot-flow by version:
 
 ```yaml
-uses: rolfsimoes/gh-bot-flow/sync-fork@v0.25.2
+uses: rolfsimoes/gh-bot-flow/sync-fork@v0.26.0
 ```
 
 Dependabot opens one pull request for all the action updates, and keeps at most one such pull request open. Add `.github/dependabot.yml`:

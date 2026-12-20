@@ -1,6 +1,9 @@
 name: Mirror push
 description: Pushes one release commit to the public mirror and makes a draft release.
 
+# The address must be the mirror itself: when the repository was moved, its old
+# address leads to the private one, and the action stops before any git call.
+#
 # Runs after the checks passed. Builds the tree again from the list of dropped
 # paths made by mirror-tree and stops unless it equals the checked tree. Then
 # it makes one release commit by the mirror owner on the mirror branch, with
@@ -101,6 +104,19 @@ runs:
         fi
         [ -n "$name" ] || name=$owner
         url="https://github.com/$owner/$REPO_NAME.git"
+        # cannot_read: ends the job when the mirror does not answer.
+        cannot_read() {
+          echo "::error::Cannot read $owner/$REPO_NAME. Check that it exists and that MIRROR_TOKEN has access to it."
+          exit 1
+        }
+        # GitHub leads the old address of a moved repository to the new one, which is private.
+        found=$(GH_TOKEN=$MIRROR_TOKEN gh api "repos/$owner/$REPO_NAME" --jq '.full_name // empty') || cannot_read
+        [[ $found =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || cannot_read
+        mirror=$owner/$REPO_NAME
+        if [ "${found,,}" != "${mirror,,}" ]; then
+          echo "::error::$owner/$REPO_NAME is the old address of $found, and there is no public repository. Create it: gh bot-flow mirror $GITHUB_REPOSITORY"
+          exit 1
+        fi
         # git asks gh for the credential; gh reads the token from GH_TOKEN.
         if ! GH_TOKEN=$MIRROR_TOKEN gh auth setup-git; then
           echo "::error::Could not set up the git credential of MIRROR_TOKEN."
@@ -109,8 +125,7 @@ runs:
 
         # The branch of the mirror is its HEAD; an empty mirror takes ours.
         if ! head=$(GH_TOKEN=$MIRROR_TOKEN git ls-remote --symref "$url" HEAD); then
-          echo "::error::Cannot read $owner/$REPO_NAME. Check that it exists and that MIRROR_TOKEN has access to it."
-          exit 1
+          cannot_read
         fi
         head_ref=refs/heads/$DEFAULT_BRANCH
         if awk '$2 == "HEAD" && $1 != "ref:" { f = 1 } END { exit !f }' <<<"$head"; then

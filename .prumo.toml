@@ -1,0 +1,7 @@
+# The rules of this repo for prumo: https://github.com/rolfsimoes/prumo/blob/main/docs/adopt.md
+# Optional rules such as "R01" go in `rules`.
+language = "bash"
+rules = ["R18", "R19"]
+
+[exceptions]
+R08 = "bot-flow is the fork flow: its files name the fork workflows and the agent files on purpose."

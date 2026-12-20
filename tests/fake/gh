@@ -11,6 +11,25 @@ mine() { [ -z "${GH_TOKEN:-}" ] || { echo "fake gh: the agent did: $all" >&2; ex
 agent() { case ${GH_TOKEN:-} in agent*) ;; *) echo "fake gh: not the agent: $all" >&2; exit 98 ;; esac; }
 # gives FILE: the answer is in the file, or it is a 404.
 gives() { has "$1" && cat "$FAKE/$1" || no "Not Found" 404; }
+# head_of NAME MARK: the sha of the branch NAME, which exists when the file MARK does. The sha is in
+# head-NAME, or a made-up one.
+# When head-NAME.next exists, the branch moves right after this read.
+head_of() {
+  has "$2" || no "Not Found" 404
+  has "head-$1" && cat "$FAKE/head-$1" || echo "head-of-$1"
+  ! has "head-$1.next" || mv "$FAKE/head-$1.next" "$FAKE/head-$1"
+}
+# closed_of NAME: the closed pull requests of the branch NAME, one line each: the head sha, a space and
+# the merge time (empty when it was not merged). The lines are in closed-NAME.
+closed_of() { has "closed-$1" && cat "$FAKE/closed-$1" || true; }
+# drop NAME MARK BEFORE: deletes the branch NAME, and the file MARK that tells it exists, when its head is
+# BEFORE. When the file late-push exists, a push with that sha lands right before the deletion.
+drop() {
+  has "$2" || no "Not Found" 404
+  ! has "late-push" || mv "$FAKE/late-push" "$FAKE/head-$1"
+  [ "$(cat "$FAKE/head-$1" 2>/dev/null)" = "$3" ] || no "Something went wrong while executing your query." 200
+  rm -f "$FAKE/$2" "$FAKE/head-$1"; log "delete"
+}
 case $all in
   # check: only reads, always with the login of the user
   "api repos/bob/app --jq .parent.full_name") mine; echo org/app ;;
@@ -46,12 +65,16 @@ case $all in
   "api user --jq "*) cat "$FAKE/email" ;;
   "api -X POST repos/ana/app/git/refs "*)
     case $GH_TOKEN in weak*) no "Resource not accessible" 403 ;; *) no "$(cat "$FAKE/refs")" "$(cat "$FAKE/refs")" ;; esac ;;
+  "api repos/org/app --jq .node_id") mine; echo R_node ;;
   "api repos/org/app --jq "*) cat "$FAKE/info" ;;
   "api repos/ana/app --jq [.full_name"*) echo "ana/app User false true main false true" ;;
   # moved: the project left ana for org, so GitHub answers the old address with the new repository
   "api repos/ana/app --jq .full_name"*) mine
     has public-403 && no "Forbidden" 403
-    if has moved; then cat "$FAKE/moved"; elif has public; then echo "ana/app $(cat "$FAKE/public")"; else no "Not Found" 404; fi ;;
+    has public-offline && { echo "error connecting to api.github.com" >&2; exit 1; }
+    made=2026-04-01T10:00:00Z; ! has public-made || made=$(cat "$FAKE/public-made")
+    if has moved; then echo "$(cat "$FAKE/moved") $made"
+    elif has public; then echo "ana/app $(cat "$FAKE/public") $made"; else no "Not Found" 404; fi ;;
   "api repos/ana/app/commits?per_page=1 "*) has files || no "Git Repository is empty." 409 ;;
   "api repos/org/app/contents/"*)
     f=${2#repos/org/app/contents/}; f=${f%%\?*}; ref=${2##*=}
@@ -64,12 +87,33 @@ case $all in
     for a in "$@"; do case $a in branch=*) br=${a#branch=} ;; esac; done
     for a in "$@"; do case $a in content=*) printf %s "${a#content=}" | base64 -d >"$FAKE/$br-$f" ;; esac; done
     log "put $f $(grep -o 'sha=[^ ]*' <<<"$all" || true)" ;;
+  # the names alone, or each name with the time it was saved
+  "secret list "*"--json name --jq"*) cut -d ' ' -f 1 "$FAKE/secrets" ;;
   "secret list "*) cat "$FAKE/secrets" ;;
-  "secret set MIRROR_TOKEN --repo org/app") cat >"$FAKE/saved"; echo MIRROR_TOKEN >>"$FAKE/secrets"; log "secret" ;;
+  "secret set MIRROR_TOKEN --repo org/app") cat >"$FAKE/saved"; 
+    sed -i.bak '/^MIRROR_TOKEN/d' "$FAKE/secrets"; echo "MIRROR_TOKEN 2026-06-01T10:00:00Z" >>"$FAKE/secrets"; log "secret" ;;
   "repo view "*) has folder && cat "$FAKE/folder" || echo org/app ;;
-  "repo create ana/app --public") rm -f "$FAKE/moved"; echo public >"$FAKE/public"; log "create" ;;
+  "repo create ana/app --public") rm -f "$FAKE/moved"; echo public >"$FAKE/public"
+    echo 2026-05-20T10:00:00Z >"$FAKE/public-made"; log "create" ;;
   "api repos/org/app/git/ref/heads/bot-flow-mirror --silent") has branch || no "Not Found" 404 ;;
   "api repos/org/app/git/ref/heads/main --jq .object.sha") echo abc ;;
+  # a leftover branch: its head, its closed pull requests, and its deletion
+  "api repos/org/app/git/ref/heads/bot-flow-agents --jq .object.sha") mine; head_of bot-flow-agents agents-branch ;;
+  "api repos/org/app/git/ref/heads/bot-flow-mirror --jq .object.sha") mine; head_of bot-flow-mirror branch ;;
+  "api repos/org/app/pulls?state=closed&head=org:bot-flow-agents&per_page=100 --jq "*) mine; closed_of bot-flow-agents ;;
+  "api repos/org/app/pulls?state=closed&head=org:bot-flow-mirror&per_page=100 --jq "*) mine; closed_of bot-flow-mirror ;;
+  "api graphql "*) mine
+    q='' i='' n='' b='' a=''
+    for x in "$@"; do
+      case $x in query=*) q=${x#*=} ;; id=*) i=${x#*=} ;; name=*) n=${x#*=} ;; before=*) b=${x#*=} ;; after=*) a=${x#*=} ;; esac
+    done
+    case $q in *updateRefs*beforeOid*afterOid*) ;; *) echo "fake gh: odd query" >&2; exit 99 ;; esac
+    [ "$i$a" = R_node0000000000000000000000000000000000000000 ] || { echo "fake gh: odd deletion" >&2; exit 99; }
+    case $n in
+      refs/heads/bot-flow-agents) drop bot-flow-agents agents-branch "$b" ;;
+      refs/heads/bot-flow-mirror) drop bot-flow-mirror branch "$b" ;;
+      *) echo "fake gh: no branch $n" >&2; exit 99 ;;
+    esac ;;
   # the branch and the pull request of the AGENTS.md section, made with the login of the user
   "api repos/org/app/git/ref/heads/bot-flow-agents --silent") mine; has agents-branch || no "Not Found" 404 ;;
   "api -X POST repos/org/app/git/refs -f ref=refs/heads/bot-flow-agents -f sha=abc --silent") mine; touch "$FAKE/agents-branch"; log "branch" ;;

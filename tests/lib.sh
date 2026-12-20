@@ -4,6 +4,7 @@
 # shellcheck disable=SC2034
 # (the variables are used by the suites that source this file)
 set -u
+unset CDPATH
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WFDIR=$ROOT/.github/workflows
@@ -138,7 +139,9 @@ exec(sys.argv[2])' "$@"
 # the context key root): its `with:` and the `default`s make the `inputs`, its steps run in order
 # in a scope of their own, and its `outputs:` become the outputs of the calling step. Other `uses:`
 # steps are skipped, except the artifact actions, emulated with folders in $RUNNER_TEMP/artifacts/NAME
-# (harness only). GITHUB_OUTPUT and GITHUB_ENV work per step. The exit code is the first failure.
+# (harness only). A `uses:` of another repository prints one line, "[dry] uses NAME@REF with
+# KEY=VALUE KEY=VALUE" (the values evaluated; `env.NAME` comes from GITHUB_ENV), and does nothing else.
+# GITHUB_OUTPUT and GITHUB_ENV work per step. The exit code is the first failure.
 # Each job prints a line "[dry] job NAME: ran" or "skipped"; each local action "[dry] action ./DIR: ran".
 read -r -d '' DRY_PY <<'PY'
 import glob, json, os, re, shutil, subprocess, sys, tempfile
@@ -169,6 +172,8 @@ def val(name):
         return SC['inputs'].get(name[7:], '')
     if name == 'runner.temp':
         return RT
+    if name.startswith('env.'):
+        return genv.get(name[4:], '')
     return ctx.get(name, DEFAULTS.get(name, ''))
 
 def func(name):
@@ -201,7 +206,7 @@ def tostr(v):
     return str(v).lower() if isinstance(v, bool) else str(v)
 
 def sub(v):
-    return re.sub(r"\$\{\{(.*?)\}\}", lambda m: tostr(ev(m.group(1))), str(v))
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda m: tostr(ev(m.group(1))), tostr(v))
 
 def cond(c, ok):
     cur_ok[0] = ok
@@ -268,8 +273,12 @@ def run_steps(steps, jenv):
             u = str(step['uses'])
             if u.startswith('./') and not u.startswith('./.github/'):
                 r = local_action(step, u, w)
-            else:
+            elif u.startswith(('actions/upload-artifact@', 'actions/download-artifact@')):
                 r = artifact(step, w)
+            else:
+                r = 0
+                if not u.startswith('./'):
+                    print('[dry] uses ' + u + (' with ' + ' '.join('%s=%s' % kv for kv in w.items()) if w else ''))
             failed = failed or r
             continue
         if 'run' not in step:
@@ -390,12 +399,18 @@ dry_setup() {
 echo "GH ${GH_TOKEN:-} $*" >>"$GHLOG"
 [ "$1" = api ] || exit 98
 shift
-path= jq= method=GET sha= force=
+path= jq= method=GET sha= force= gquery= gid= gname= gbefore= gafter=
 while [ $# -gt 0 ]; do
   case $1 in
     --jq) jq=$2; shift ;;
     -X) method=$2; shift ;;
-    -f|-F) case $2 in sha=*) sha=${2#sha=} ;; force=*) force=${2#force=} ;; esac; shift ;;
+    -f|-F)
+      case $2 in
+        sha=*) sha=${2#sha=} ;; force=*) force=${2#force=} ;;
+        query=*) gquery=${2#query=} ;; id=*) gid=${2#id=} ;; name=*) gname=${2#name=} ;;
+        before=*) gbefore=${2#before=} ;; after=*) gafter=${2#after=} ;;
+      esac
+      shift ;;
     -*) ;;
     *) [ -n "$path" ] || path=$1 ;;
   esac
@@ -404,7 +419,30 @@ done
 refs="repos/$STUB_FORK/git"
 case "${GH_TOKEN:-} $method $path" in
   "PUSH GET user") json='{"login":"'"$STUB_OWNER"'"}' ;;
+  "PUSH GET repos/$STUB_FORK") json='{"node_id":"R_kgDOstub"}' ;;
+  # GraphQL updateRefs: moves the ref only when it is at `before`; a commit the fork lacks, or a
+  # rewind without force, is an error with the vague text of GitHub. STUB_DEV_AT_UPDATE: a push to
+  # dev that lands when the update is asked for. STUB_DEV_ERR: the update of dev is refused.
+  "PUSH "*" graphql")
+    if [ "$gname" = refs/heads/dev ] && [ -n "${STUB_DEV_AT_UPDATE:-}" ]; then
+      git -C "$REMOTE" update-ref refs/heads/dev "$STUB_DEV_AT_UPDATE"
+    fi
+    if [ -n "${STUB_FORK_GONE:-}" ]; then touch "$T_LAG.gone"; echo "gh: Server Error" >&2; exit 1; fi
+    if [ "$gname" = refs/heads/dev ] && [ -n "${STUB_DEV_ERR:-}" ]; then
+      echo "gh: $STUB_DEV_ERR" >&2; exit 1
+    fi
+    old=$(git -C "$REMOTE" rev-parse -q --verify "$gname" 2>/dev/null) || old=
+    ok=1
+    [[ $gquery == *updateRefs* ]] && [ "$gid" = R_kgDOstub ] && [ -n "$old" ] \
+      && [ "$old" = "$gbefore" ] && git -C "$REMOTE" cat-file -e "$gafter^{commit}" 2>/dev/null \
+      && { [[ $gquery == *"force:true"* ]] || git -C "$REMOTE" merge-base --is-ancestor "$old" "$gafter"; } \
+      || ok=
+    [ -n "$ok" ] || { echo "gh: Something went wrong while executing your query. (HTTP 200)" >&2; exit 1; }
+    git -C "$REMOTE" update-ref "$gname" "$gafter"
+    json='{"data":{"updateRefs":{"clientMutationId":null}}}' ;;
+  # STUB_FORK_GONE: the update of dev fails, and after it dev cannot be read.
   "PUSH GET $refs/matching-refs/heads/"*)
+    if [ -e "$T_LAG.gone" ]; then echo "gh: Server Error" >&2; exit 1; fi
     name=${path#"$refs/matching-refs/"}
     json=$(git -C "$REMOTE" for-each-ref --format='%(refname) %(objectname)' "refs/$name" \
       | jq -R 'split(" ") | {ref: .[0], object: {sha: .[1]}}' | jq -s .)
@@ -429,8 +467,20 @@ case "${GH_TOKEN:-} $method $path" in
     fi
     git -C "$REMOTE" update-ref "$ref" "$sha"
     json='{}' ;;
-  "ghtoken GET "*state=open*) json=${STUB_OPEN:-[]} ;;
-  "ghtoken GET "*state=closed*) json=${STUB_CLOSED:-[]} ;;
+  "ghtoken GET "*state=open*)
+    json=${STUB_OPEN:-[]}
+    if [[ $path == *"&base="* ]]; then
+      b=${path#*&base=}
+      json=$(jq -c --arg b "${b%%&*}" 'map(select(.base.ref == $b))' <<<"$json")
+    fi ;;
+  # A closed pull request with no base.ref is one into the branch that the query names.
+  "ghtoken GET "*state=closed*)
+    json=${STUB_CLOSED:-[]}
+    if [[ $path == *"&base="* ]]; then
+      b=${path#*&base=}
+      json=$(jq -c --arg b "${b%%&*}" 'map(select((.base.ref // $b) == $b))' <<<"$json")
+    fi
+    if [[ $path == *"per_page=1" ]]; then json=$(jq -c '.[:1]' <<<"$json"); fi ;;
   *) echo "gh: Bad credentials (HTTP 401)" >&2; exit 1 ;;
 esac
 if [ -n "$jq" ]; then printf '%s\n' "$json" | jq -r "$jq"; else printf '%s\n' "$json"; fi
@@ -505,7 +555,7 @@ UPSTREAM=$ORG/r
 # paths: an https request fails). No git identity is set, as on a runner. The stand-in gh answers
 # only the calls of the contract (anything else is an error "no answer for"), from the real repos;
 # the pull request lists come from STUB_OPEN and STUB_CLOSED (JSON; the closed query is filtered by
-# its base=); there is no compare call: it gets "no answer for". STUB_FAIL, a list of closed open
+# its base=); compare gives the commits up to a sha that the fork still has. STUB_FAIL, a list of closed open
 # fetch fetchorg fetchfork, makes that read fail. It logs "GH repo|pr|none ARGS" in
 # $GHLOG (the token by name, never its value) and the pull requests it opens, one JSON line each,
 # in $PRLOG. A git in $T/shim (used only by up_dry) logs "GIT token SUBCOMMAND ARGS" in $GITLOG,
@@ -523,9 +573,11 @@ repair_setup() {
   : >"$PRLOG"
   : >"$GITLOG"
   REAL_GIT=$(command -v git)
+  PATCHLOG=$T/patches
+  : >"$PATCHLOG"
   export DRY_CWD=$T/work GITHUB_REPOSITORY=$FORK STUB_UP=$UPSTREAM STUB_ORG=$ORGW PRLOG GITLOG \
-    RACE_OUT REAL_GIT
-  unset STUB_OPEN STUB_CLOSED STUB_FAIL UP_RACE
+    RACE_OUT REAL_GIT PATCHLOG
+  unset STUB_OPEN STUB_CLOSED STUB_FAIL UP_RACE STUB_PR_TITLE STUB_PR_BODY STUB_PR_LAG STUB_PATCH_FAIL
   git -C "$ORGW" push -q "$REMOTE" "$C2:refs/heads/main"
   git clone -q "$ORGW" "$AG" 2>/dev/null
   git -C "$AG" switch -q -c dev "$C2"
@@ -541,15 +593,18 @@ if [ "$1 ${2:-}" = "auth setup-git" ]; then
 fi
 if [ "$1" != api ]; then echo "gh: no answer for: $*" >&2; exit 99; fi
 shift
-path= jq= method=GET title= head= base= bodyf=
+path= jq= method=GET title= head= base= bodyf= bodyv= hasbody= hastitle= paginate= input=
 while [ $# -gt 0 ]; do
   case $1 in
     --jq) jq=$2; shift ;;
+    --paginate) paginate=1 ;;
+    --input) input=$2; shift ;;
     -X) method=$2; shift ;;
     -f|-F)
       case $2 in
-        title=*) title=${2#title=} ;; head=*) head=${2#head=} ;; base=*) base=${2#base=} ;;
-        body=@*) bodyf=${2#body=@} ;;
+        title=*) title=${2#title=}; hastitle=1 ;; head=*) head=${2#head=} ;; base=*) base=${2#base=} ;;
+        body=@*) bodyf=${2#body=@}; hasbody=1 ;;
+        body=*) bodyv=${2#body=}; hasbody=1 ;;
       esac
       shift ;;
     -*) ;;
@@ -563,7 +618,13 @@ fail() {
 case "$tok $method $path" in
   "repo GET repos/$STUB_FORK") json='{"parent":{"full_name":"'"$STUB_UP"'"}}' ;;
   "pr GET repos/$STUB_UP") json='{"default_branch":"main"}' ;;
-  "pr GET repos/$STUB_UP/pulls?state=open&head="*) fail open; json=${STUB_OPEN:-[]} ;;
+  "pr GET repos/$STUB_UP/pulls?state=open&head="*)
+    fail open
+    json=${STUB_OPEN:-[]}
+    if [[ $path == *"&base="* ]]; then
+      b=${path#*&base=}
+      json=$(jq -c --arg b "${b%%&*}" 'map(select(.base.ref == $b))' <<<"$json")
+    fi ;;
   "pr GET repos/$STUB_UP/pulls?state=closed"*head=*)
     fail closed
     json=${STUB_CLOSED:-[]}
@@ -572,7 +633,65 @@ case "$tok $method $path" in
       json=$(jq -c --arg b "${b%%&*}" 'map(select(.base.ref == $b))' <<<"$json")
     fi ;;
   "pr GET repos/$STUB_UP/pulls?state=closed"*) json=${STUB_CLOSED:-[]} ;;
-  "pr GET repos/$STUB_UP/pulls/"[0-9]*) json='{"merged_by":{"login":"maint"}}' ;;
+  # The commits of an open pull request: main..dev of the fork, oldest first, in pages (30 by
+  # default, or per_page; --paginate gives every page). STUB_PR_LAG=FILE holds a count: while it
+  # is above 0, each read drops the last commit and lowers it (GitHub is slow to list a new push).
+  "pr GET repos/$STUB_UP/pulls/"[0-9]*/commits*)
+    all=$(g -C "$REMOTE" log --reverse --format='%H%x1f%P%x1f%B%x1e' \
+      "$(g -C "$STUB_ORG" rev-parse refs/heads/main)..refs/heads/dev" \
+      | jq -Rsc 'split("\u001e") | map(select(test("\\S")) | split("\u001f")
+        | {sha: (.[0] | ltrimstr("\n")), parents: (.[1] | split(" ")),
+          commit: {message: (.[2:] | join("\u001f") | sub("\n+$"; ""))}})')
+    per=$(sed -n 's/.*per_page=\([0-9]*\).*/\1/p' <<<"$path")
+    pg=$(sed -n 's/.*[?&]page=\([0-9]*\).*/\1/p' <<<"$path")
+    per=${per:-30} pg=${pg:-1}
+    if [ "$pg" = 1 ] || [ -n "$paginate" ]; then
+      lag=$(cat "${STUB_PR_LAG:-/dev/null}" 2>/dev/null || echo 0)
+      if [ "${lag:-0}" -gt 0 ]; then
+        echo $((lag - 1)) >"$STUB_PR_LAG"
+        all=$(jq -c '.[:-1]' <<<"$all")
+      fi
+    fi
+    if [ -n "$paginate" ]; then
+      pg=1
+      while :; do
+        json=$(jq -c --argjson p "$pg" --argjson n "$per" '.[($p - 1) * $n : $p * $n]' <<<"$all")
+        [ "$json" != '[]' ] || exit 0
+        if [ -n "$jq" ]; then printf '%s\n' "$json" | jq -r "$jq"; else printf '%s\n' "$json"; fi
+        pg=$((pg + 1))
+      done
+    fi
+    json=$(jq -c --argjson p "$pg" --argjson n "$per" '.[($p - 1) * $n : $p * $n]' <<<"$all") ;;
+  # The commits of dev before the push, by their sha: what the fork still has, though no branch does.
+  "pr GET repos/$STUB_UP/compare/main...bot:"*)
+    old=${path#*...bot:}
+    old=${old%%\?*}
+    g -C "$REMOTE" cat-file -e "$old^{commit}" 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    json=$(g -C "$REMOTE" log --reverse --format='%H%x1f%P%x1f%B%x1e' \
+      "$(g -C "$STUB_ORG" rev-parse refs/heads/main)..$old" \
+      | jq -Rsc '{commits: (split("\u001e") | map(select(test("\\S")) | split("\u001f")
+        | {sha: (.[0] | ltrimstr("\n")), parents: (.[1] | split(" ")),
+          commit: {message: (.[2:] | join("\u001f") | sub("\n+$"; ""))}}))}') ;;
+  # A pull request: its title and body come from STUB_PR_TITLE and STUB_PR_BODY (unset: null).
+  "pr GET repos/$STUB_UP/pulls/"[0-9]*)
+    bargs=(--argjson b null)
+    [ -z "${STUB_PR_BODY+x}" ] || bargs=(--arg b "$STUB_PR_BODY")
+    json=$(jq -nc --arg t "${STUB_PR_TITLE-}" "${bargs[@]}" \
+      '{merged_by: {login: "maint"}, title: $t, body: $b}') ;;
+  # PATCH of a pull request: one JSON line {number, title?, body?} in $PATCHLOG, whatever the
+  # answer; STUB_PATCH_FAIL refuses it.
+  "pr PATCH repos/$STUB_UP/pulls/"[0-9]*)
+    if [ -n "$input" ]; then
+      if [ "$input" = - ]; then cat; else cat "$input"; fi \
+        | jq -c --argjson n "${path##*/}" '{number: $n} + .' >>"$PATCHLOG"
+    else
+      if [ -n "$bodyf" ]; then bodyv=$(cat "$bodyf"; echo x); bodyv=${bodyv%x}; fi
+      jq -nc --argjson n "${path##*/}" --arg t "$title" --arg b "$bodyv" --arg ht "$hastitle" \
+        --arg hb "$hasbody" '{number: $n} + (if $ht != "" then {title: $t} else {} end)
+        + (if $hb != "" then {body: $b} else {} end)' >>"$PATCHLOG"
+    fi
+    [ -z "${STUB_PATCH_FAIL:-}" ] || { echo "gh: Validation Failed (HTTP 422)" >&2; exit 1; }
+    json='{}' ;;
   "pr POST repos/$STUB_UP/pulls")
     n=$(($(wc -l <"$PRLOG") + 7))
     jq -nc --arg t "$title" --arg h "$head" --arg b "$base" --rawfile body "$bodyf" \
@@ -737,9 +856,12 @@ up_no_leak() {
 
 # ----- prumo.yml -----
 
-# prumo_dry [KEY=VALUE...]: the prumo workflow for a pull request in an org repo.
+# prumo_dry [KEY=VALUE...]: the dry run of the OLD action for a pull request in an org repo. It runs
+# a copy of templates/workflows/prumo.yml in $T/prumo.yml, with the bot-flow action replaced by ./prumo.
 prumo_dry() {
-  dry "$PF" github.event_name=pull_request github.event.pull_request.base.sha=basesha \
+  sed -E 's#rolfsimoes/gh-bot-flow/prumo@v[0-9]+\.[0-9]+\.[0-9]+#./prumo#' \
+    "$TWFDIR/prumo.yml" >"$T/prumo.yml"
+  dry "$T/prumo.yml" github.event_name=pull_request github.event.pull_request.base.sha=basesha \
     "$@"
 }
 
@@ -753,28 +875,31 @@ prumo_check() {
 # ----- check.yml: the tag rule -----
 
 # check_dry TREE_VERSION TAG [checkout]: the check.yml workflow for a release tag. The files of the
-# release hold a VERSION file with the text TREE_VERSION and the R15 check of prumo (the repo's
-# copy): in the artifact mirror-tree, or, with `checkout`, in the work tree. python and make are
-# stubs, so no network and no real checks. R15 itself is real.
+# release hold a VERSION file with the text TREE_VERSION: in the artifact mirror-tree, or, with
+# `checkout`, in the work tree. python, make and shellcheck are stubs, so no network and no real
+# checks; with MAKE_FAILS set, make fails. The prumo action is not run: its step is one printed line.
+# Sets CHECK_WANT, the folder the prumo step must get (the tree folder, or the work tree of the run).
 check_dry() {
   local ver=$1 tag=$2
   dry_setup "$FORK"
   printf '#!/bin/sh\nexit 0\n' >"$T/bin/python"
-  printf '#!/bin/sh\necho "make $*"\n' >"$T/bin/make"
+  if [ -n "${MAKE_FAILS:-}" ]; then
+    printf '#!/bin/sh\necho "make $*"\nexit 1\n' >"$T/bin/make"
+  else
+    printf '#!/bin/sh\necho "make $*"\n' >"$T/bin/make"
+  fi
   printf '#!/bin/sh\necho "shellcheck $*"\n' >"$T/bin/shellcheck"
   chmod +x "$T/bin/python" "$T/bin/make" "$T/bin/shellcheck"
-  local r15=$ROOT/tests/prumo/test_r15_release_tag.sh
   if [ "${3:-}" = checkout ]; then
     printf '%s\n' "$ver" >"$ORGW/VERSION"
-    mkdir -p "$ORGW/tests/prumo"
-    cp "$r15" "$ORGW/tests/prumo/" || return 1
+    CHECK_WANT=${DRY_CWD:-$ORGW}
     dry "$CF" inputs.tree= "inputs.tag=$tag"
     return 0
   fi
-  mkdir -p "$T/pk/tests/prumo" "$RT/artifacts/mirror-tree"
+  mkdir -p "$T/pk" "$RT/artifacts/mirror-tree"
   printf '%s\n' "$ver" >"$T/pk/VERSION"
-  cp "$r15" "$T/pk/tests/prumo/" || return 1
   tar -C "$T/pk" -cf "$RT/artifacts/mirror-tree/tree.tar" .
+  CHECK_WANT=$RT/check-tree
   dry "$CF" inputs.tree=mirror-tree "inputs.tag=$tag"
 }
 
@@ -811,6 +936,20 @@ case "$1 $2" in
     [ -z "${STUB_NO_EMAIL:-}" ] || json='{"login":"'"$STUB_OWNER"'","name":"Mirror Owner","email":null}'
     [ -z "${STUB_NO_NAME:-}" ] || json=$(printf '%s' "$json" | jq -c '.name = null')
     if [ -n "$jq" ]; then printf '%s\n' "$json" | jq -r "$jq"; else printf '%s\n' "$json"; fi ;;
+  # a repository: .full_name is the name asked for, or STUB_FULL_NAME (the address of a moved
+  # project leads to another repository); STUB_REPO_ERR: GitHub cannot show it.
+  "api repos/"*)
+    [ -n "${GH_TOKEN:-}" ] || exit 1
+    [ -z "${STUB_REPO_ERR:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    jq=
+    p=$2
+    shift 2
+    while [ $# -gt 0 ]; do
+      [ "$1" != --jq ] || jq=$2
+      shift
+    done
+    json=$(jq -nc --arg n "${STUB_FULL_NAME:-${p#repos/}}" '{full_name: $n}')
+    if [ -n "$jq" ]; then printf '%s\n' "$json" | jq -r "$jq"; else printf '%s\n' "$json"; fi ;;
   "auth setup-git")
     [ -n "${GH_TOKEN:-}" ] || exit 1
     [ -z "${STUB_SETUP_FAIL:-}" ] || { echo "gh: setup-git failed" >&2; exit 1; } ;;
@@ -828,7 +967,7 @@ case "$1 $2" in
 esac
 SH
   chmod +x "$T/bin/gh"
-  export NOTES_OUT=$T/notes-copy
+  export NOTES_OUT=$T/notes-copy GITHUB_REPOSITORY=$ORG/r
   # the checkout of the real job has origin/<default branch> at the tip
   git -C "$ORGW" update-ref refs/remotes/origin/main "$C2"
   # only local paths: any https access fails at once, never reaching a real host
@@ -940,7 +1079,7 @@ LEFT_OUT="AGENTS.md CLAUDE.md llms.txt docs/AGENTS.md sub/deep/CLAUDE.md sub/llm
 .github/workflows/sync-fork.yml .github/workflows/upstream-pr.yml .github/workflows/mirror.yml .github/workflows/prumo.yml
 .github/dependabot.yml .prumo/prumo.toml .prumo/tests/x.py"
 KEPT="README.md src/app.py NOTAGENTS.md AGENTS.md.bak docs/llms.txt.old docs/readme.md
-.github/workflows/release.yml .github/workflows/ci.yml .github/workflows/check.yml .github/workflows/prumo.yaml .github/workflows/prumo-x.yml ci/prumo.yml .github/dependabot.yaml agents.md claude.md LLMS.TXT pkg/.prumo/x"
+.prumo.toml .github/workflows/release.yml .github/workflows/ci.yml .github/workflows/check.yml .github/workflows/prumo.yaml .github/workflows/prumo-x.yml ci/prumo.yml .github/dependabot.yaml agents.md claude.md LLMS.TXT pkg/.prumo/x"
 LEFT_OUT_RE='(^|/)(AGENTS\.md|CLAUDE\.md|llms\.txt)$|^\.github/workflows/(sync-fork|upstream-pr|mirror|prumo)\.yml$|^\.github/dependabot\.yml$|^\.prumo/'
 
 # ----- mirror.yml: files left out of the mirror -----
@@ -1129,6 +1268,37 @@ repo_first_line() {
   for f in sync-fork.yml upstream-pr.yml mirror.yml prumo.yml; do
     sed -i "1s/.*/$1/" "$R/.github/workflows/$f"
   done
+}
+
+# repo_new_model [TAG [SUFFIX]]: the repo $R moves to the new model of prumo: a .prumo.toml at the top
+# and a prumo.yml that calls rolfsimoes/prumo/check@TAG (default v0.12.0) in a uses: line, then SUFFIX.
+# Its check.yml calls the same action.
+# shellcheck disable=SC2016
+repo_new_model() {
+  printf 'language = "bash"\nrules = ["R18"]\n' >"$R/.prumo.toml"
+  cat >"$R/.github/workflows/prumo.yml" <<EOF
+name: Prumo
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  prumo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run the prumo checks
+        uses: rolfsimoes/prumo/check@${1:-v0.12.0}${2:-}
+        with:
+          base-sha: \${{ github.event.pull_request.base.sha }}
+EOF
+  printf '%s\n' 'name: Check' 'on:' '  workflow_call:' 'jobs:' '  check:' '    runs-on: ubuntu-latest' \
+    '    steps:' '      - run: make check' '      - name: Run the prumo checks' \
+    '        uses: rolfsimoes/prumo/check@v0.12.0' '        with:' '          release: true' \
+    '          tag: ${{ inputs.tag }}' '      - run: echo done' >"$R/.github/workflows/check.yml"
+  repo_track
 }
 
 # step_script WHICH: the run text of one step of prumo.yml: "language" (id language) or

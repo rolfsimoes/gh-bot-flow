@@ -1,6 +1,8 @@
 name: Prumo
 description: Runs every check of a prumo repo through .prumo/check.
 
+# For the old model of prumo only (the rules copied in the repo, the file .prumo/prumo.toml). A
+# project with a .prumo.toml at its top uses the action rolfsimoes/prumo/check; this action stops it.
 # Checks out the repo with the full history and tags, sets up the language the
 # repo names in .prumo/prumo.toml, and runs `.prumo/check` with the base sha in
 # `PRUMO_BASE_SHA`. A repo without a `.prumo` folder is not a prumo repo; the
@@ -55,6 +57,10 @@ runs:
         PRUMO_BASE_SHA: ${{ inputs.base-sha }}
       run: |
         set -euo pipefail
+        if [ -f .prumo.toml ]; then
+          echo "::error::.prumo.toml needs the action of prumo. In .github/workflows/prumo.yml, write: uses: rolfsimoes/prumo/check@vX.Y.Z"
+          exit 1
+        fi
         if [ ! -e .prumo ]; then
           echo "no .prumo: not a prumo repo"
           exit 0

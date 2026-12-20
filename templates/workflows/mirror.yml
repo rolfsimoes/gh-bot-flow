@@ -15,8 +15,8 @@ name: Mirror
 #
 # The tag must be vMAJOR.MINOR.PATCH, and not lower than the highest earlier
 # tag of that form: the mirror only moves forward. Another tag fails the job
-# before anything reaches the mirror. The version step is checked on each pull
-# request by prumo.
+# before anything reaches the mirror. In a Python repo that adopts it,
+# prumo rule R16 also checks the version step on each pull request.
 #
 # After the push, the job creates a draft release of the tag in the mirror,
 # when it has none. Its notes are the titles of the first-parent commits
@@ -71,7 +71,7 @@ jobs:
     steps:
       - name: Build and upload the tree of the release
         id: tree
-        uses: rolfsimoes/gh-bot-flow/mirror-tree@v0.25.2
+        uses: rolfsimoes/gh-bot-flow/mirror-tree@v0.26.0
         with:
           mirror-token: ${{ secrets.MIRROR_TOKEN }}
           ref-name: ${{ github.ref_name }}
@@ -92,7 +92,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Push to the mirror
-        uses: rolfsimoes/gh-bot-flow/mirror-push@v0.25.2
+        uses: rolfsimoes/gh-bot-flow/mirror-push@v0.26.0
         with:
           mirror-token: ${{ secrets.MIRROR_TOKEN }}
           ref-name: ${{ github.ref_name }}

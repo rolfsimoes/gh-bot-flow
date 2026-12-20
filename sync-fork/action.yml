@@ -53,13 +53,13 @@ runs:
         owner=$(fork_api user --jq .login)
         fork="$owner/$REPO_NAME"
 
-        # move_branch NAME FORCE: points the fork branch to SHA. Right after a push the fork may not
-        # see the new commit yet ("Object does not exist"); then it tries again for up to a minute.
+        # move_branch NAME: points the fork branch to SHA, never forced. Right after a push the fork may
+        # not see the new commit yet ("Object does not exist"); then it tries again for up to a minute.
         move_branch() {
           local try err
           for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
             if err=$(fork_api -X PATCH "repos/$fork/git/refs/heads/$1" \
-              -f "sha=$SHA" -F "force=$2" --silent 2>&1); then
+              -f "sha=$SHA" -F force=false --silent 2>&1); then
               return 0
             fi
             [[ $err == *"Object does not exist"* ]] || break
@@ -82,7 +82,7 @@ runs:
           exit 0
         fi
         rc=0
-        move_branch "$BRANCH" false || rc=$?
+        move_branch "$BRANCH" || rc=$?
         if [ "$rc" = 2 ]; then
           echo "::error::$fork $BRANCH has commits of its own. Nothing was forced."
           exit 1
@@ -107,13 +107,14 @@ runs:
           echo "dev has an open pull request; left as is."
           exit 0
         fi
-        q="state=closed&head=$owner:dev&sort=updated&direction=desc&per_page=1"
-        last=$(gh api "repos/$UPSTREAM/pulls?$q" \
-          --jq '.[0] | select(.merged_at != null) | .head.sha')
-        if [ "$last" != "$dev_sha" ]; then
+        # Only pull requests into this branch count: what another branch took is not here. The newest ones
+        # are enough, since dev starts again after each merge.
+        q="state=closed&head=$owner:dev&base=$DEFAULT_BRANCH&sort=updated&direction=desc&per_page=100"
+        merged=$(gh api "repos/$UPSTREAM/pulls?$q" --jq '.[] | select(.merged_at != null) | .head.sha')
+        if ! grep -qx "$dev_sha" <<<"$merged"; then
           # The API refuses this update when dev has commits of its own, so none can be lost.
           rc=0
-          move_branch dev false || rc=$?
+          move_branch dev || rc=$?
           if [ "$rc" = 2 ]; then
             echo "dev has commits of its own; left as is."
           elif [ "$rc" != 0 ]; then
@@ -124,11 +125,25 @@ runs:
           fi
           exit 0
         fi
-        # Read dev again right before the forced update, to keep a push made meanwhile.
-        dev_now=$(branch_sha dev)
-        if [ "$dev_now" != "$dev_sha" ]; then
-          echo "dev moved; left as is."
-          exit 0
+        # The forced update names the commit that was read: GitHub moves dev only when dev is still
+        # there, so a push made meanwhile is kept.
+        if ! id=$(fork_api "repos/$fork" --jq .node_id); then
+          echo "::error::Could not read $fork."
+          exit 1
         fi
-        move_branch dev true
+        query='mutation($id:ID!,$name:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){updateRefs(input:{repositoryId:$id,refUpdates:[{name:$name,beforeOid:$before,afterOid:$after,force:true}]}){clientMutationId}}'
+        if ! err=$(fork_api graphql -f "query=$query" -f "id=$id" -f name=refs/heads/dev \
+          -f "before=$dev_sha" -f "after=$SHA" --silent 2>&1); then
+          # The text of the API does not say why, so dev is read again. A failed read is an error too.
+          # When dev is at SHA, the update was made and only its answer was lost.
+          dev_now=$(branch_sha dev) || dev_now=$dev_sha
+          if [ "$dev_now" = "$dev_sha" ]; then
+            echo "$err" >&2
+            echo "::error::Could not update $fork dev."
+            exit 1
+          elif [ "$dev_now" != "$SHA" ]; then
+            echo "dev moved; left as is."
+            exit 0
+          fi
+        fi
         echo "dev reset to $DEFAULT_BRANCH ($SHA)."

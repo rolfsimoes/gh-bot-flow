@@ -6,14 +6,18 @@ description: Opens, or updates, the pull request of the fork branch dev in the u
 # pull request upstream is assigned and asked to review. Every value comes in
 # as an input.
 #
-# With no open pull request, it fetches both sides into a repository of its own
+# Only an open pull request into the upstream default branch counts. A push to
+# it updates its title and its text too, each one only when it is still as this
+# job wrote it.
+#
+# With no such pull request, it fetches both sides into a repository of its own
 # and decides with git. When dev still holds the commits of a pull request that
 # was squashed (the sync did not run, or came late), only the commits after them
 # are replayed on the upstream default branch, and dev is updated with a lease
 # on the commit that was read at the start. This is the only forced update here.
-# With a conflict, a merge commit in the new work, or a dev that moved
-# meanwhile, the job fails and changes nothing. The dev of an open pull request
-# is never changed.
+# With a conflict, a merge commit in the new work, a dev that moved meanwhile,
+# or an open pull request from dev into another branch, the job fails and
+# changes nothing. The dev of an open pull request is never changed.
 
 inputs:
   pr-token:
@@ -85,15 +89,124 @@ runs:
             --jq '[.requested_reviewers[].login] | join(" ")' || echo "::warning::Could not ask $login to review."
         }
 
-        existing=$(gh api "repos/$upstream/pulls?state=open&head=$head" --jq '.[0].number // empty') \
+        # The title and the text of the pull request come from a file with the first line of the message
+        # of each commit, oldest first. They are data from outside: never printed here.
+        # make_title N FILE: the title for the first N commits. GitHub takes 256 characters.
+        make_title() {
+          local more=""
+          [ "$1" = 1 ] || more=" (+$(($1 - 1)) more)"
+          sed -n "$1p" "$2" | jq -Rr --arg more "$more" \
+            '(256 - ($more | length)) as $n | (if length > $n then .[:$n - 3] + "..." else . end) + $more'
+        }
+        # make_text N FILE: the text for the first N commits. GitHub takes 65536 characters; awk reads to the
+        # end, so that head does not stop half way.
+        make_text() {
+          head -n "$1" "$2" | awk '
+            { size += length($0) + 3 }
+            size <= 60000 { print "- " $0; next }
+            !cut { print "- ..."; cut = 1 }'
+        }
+
+        # keep_subjects IN OUT: from lines "SHA PARENTS SUBJECT" it keeps the subjects, without those of the
+        # merge commits (main taken into dev is no work of dev), unless there is nothing else.
+        keep_subjects() {
+          sed -n 's/^[^ ]* [01] //p' "$1" | tr -d '\r' >"$2"
+          [ -s "$2" ] || sed 's/^[^ ]* [^ ]* //' "$1" | tr -d '\r' >"$2"
+        }
+        # What the API gives for a commit, as such a line.
+        line='"\(.sha) \(.parents | length) \(.commit.message | split("\n")[0] // "")"'
+
+        # read_commits NUMBER: writes $work/subjects from the commits of the pull request. Right after a
+        # push the list may not end with dev yet; then it tries again for a short time. GitHub lists 250
+        # commits at most: a longer list never ends with dev.
+        read_commits() {
+          local try
+          for try in 1 2 3 4 5 6; do
+            [ "$try" = 1 ] || sleep 5
+            gh api --paginate "repos/$upstream/pulls/$1/commits?per_page=100" \
+              --jq ".[] | $line" >"$work/commits" || continue
+            if [ "$(tail -n 1 "$work/commits" | cut -d ' ' -f 1)" = "$dev" ]; then
+              keep_subjects "$work/commits" "$work/subjects"
+              return
+            fi
+            [ "$(wc -l <"$work/commits")" -lt 250 ] || return 1
+          done
+          return 1
+        }
+
+        # read_old: writes $work/old from the commits of dev before this push, which GitHub still knows when
+        # a push by force took them out. The file is empty when there are none.
+        read_old() {
+          local before
+          : >"$work/old"
+          before=$(jq -r '.before // ""' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null) || return 0
+          [[ $before =~ ^[0-9a-f]{40}$ ]] || return 0
+          gh api --paginate "repos/$upstream/compare/$base...$HEAD_OWNER:$before?per_page=100" \
+            --jq ".commits[] | $line" >"$work/before" 2>/dev/null || return 0
+          keep_subjects "$work/before" "$work/old"
+        }
+
+        # made_here VALUE MAKER: true when VALUE is what MAKER gives for the first commits, or for all the
+        # commits that dev had before this push. Else someone wrote it.
+        made_here() {
+          local i count
+          count=$(wc -l <"$work/subjects")
+          for ((i = 1; i < count; i++)); do
+            [ "$1" != "$("$2" "$i" "$work/subjects")" ] || return 0
+          done
+          count=$(wc -l <"$work/old")
+          [ "$count" -gt 0 ] && [ "$1" = "$("$2" "$count" "$work/old")" ]
+        }
+
+        # follow NUMBER: brings the title and the text of the open pull request to all its commits. Each one
+        # changes only when this job made it. A failure only warns.
+        follow() {
+          local number=$1 count title text new_title new_text what="" args=()
+          if ! read_commits "$number"; then
+            echo "::warning::The commits of the pull request do not end with dev; its title and text stay."
+            return 0
+          fi
+          if ! gh api "repos/$upstream/pulls/$number" >"$work/open.json" \
+            || ! title=$(jq -r '.title // ""' "$work/open.json" | tr -d '\r') \
+            || ! text=$(jq -r '.body // ""' "$work/open.json" | tr -d '\r'); then
+            echo "::warning::Could not read the title and text of the pull request; they stay."
+            return 0
+          fi
+          read_old
+          count=$(wc -l <"$work/subjects")
+          new_title=$(make_title "$count" "$work/subjects")
+          new_text=$(make_text "$count" "$work/subjects")
+          if [ "$title" != "$new_title" ] && made_here "$title" make_title; then
+            args+=(-f "title=$new_title")
+            what=Title
+          fi
+          if [ "$text" != "$new_text" ] && made_here "$text" make_text; then
+            args+=(-f "body=$new_text")
+            what=${what:+Title and text}
+            what=${what:-Text}
+          fi
+          case $what in
+            "") return 0 ;;
+            "Title and text") what="$what follow" ;;
+            *) what="$what follows" ;;
+          esac
+          if gh api -X PATCH "repos/$upstream/pulls/$number" "${args[@]}" --silent; then
+            echo "$what the new commits."
+          else
+            echo "::warning::Could not update the title and text of the pull request."
+          fi
+        }
+
+        base=$(gh api "repos/$upstream" --jq .default_branch) || die "Could not read $upstream."
+
+        existing=$(gh api "repos/$upstream/pulls?state=open&head=$head&base=$base" --jq '.[0].number // empty') \
           || die "Could not read the open pull requests of $upstream."
         if [ -n "$existing" ]; then
           echo "Updated: https://github.com/$upstream/pull/$existing"
+          follow "$existing" || echo "::warning::Could not update the title and text of the pull request."
           notify "$existing"
           exit 0
         fi
-
-        base=$(gh api "repos/$upstream" --jq .default_branch) || die "Could not read $upstream."
 
         # A repository of this job, with a git config of its own: gh writes the credential helper there,
         # and nothing of the runner (hooks, signing, cleanup of messages) changes the result.
@@ -170,6 +283,11 @@ runs:
             echo "All of dev is already accepted in $base; no pull request."
             exit 0
           fi
+          # An open pull request from dev into another branch would change too.
+          other=$(gh api "repos/$upstream/pulls?state=open&head=$head" \
+            --jq '.[0] // empty | "#\(.number) into \(.base.ref)"') \
+            || die "Could not read the open pull requests of $upstream."
+          [ -z "$other" ] || by_hand "the open pull request $other also uses dev"
           if ! git push -q --force-with-lease=refs/heads/dev:"$dev" "$fork_url" "$new:refs/heads/dev"; then
             now=$(read_dev) || now=$dev
             [ "$now" != "$dev" ] || by_hand "the fork refused the update"
@@ -190,13 +308,13 @@ runs:
         fi
         # subject COMMIT: prints the first line of its message.
         subject() { git log -1 --format=%B "$1" | sed -n 1p; }
-        title=$(subject "$dev")
-        if [ "$ahead" != "1" ]; then
-          title="$title (+$((ahead - 1)) more)"
-        fi
-        for commit in $(git rev-list --reverse "$main..$dev"); do
-          printf -- '- %s\n' "$(subject "$commit")"
-        done >"$work/body.md"
+        git rev-list --reverse --parents "$main..$dev" | while read -r commit parents; do
+          printf '%s %d %s\n' "$commit" "$(wc -w <<<"$parents")" "$(subject "$commit")"
+        done >"$work/commits"
+        keep_subjects "$work/commits" "$work/subjects"
+        count=$(wc -l <"$work/subjects")
+        title=$(make_title "$count" "$work/subjects")
+        make_text "$count" "$work/subjects" >"$work/body.md"
 
         if ! gh api -X POST "repos/$upstream/pulls" \
           -f title="$title" -f head="$head" -f base="$base" -F body=@"$work/body.md" >"$work/pr.json"; then

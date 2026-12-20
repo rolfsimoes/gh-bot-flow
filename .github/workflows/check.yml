@@ -1,10 +1,9 @@
 name: Check
 
-# The release check. Pull requests run the full suite through prumo.yml and
-# .prumo/check. This workflow is called by mirror.yml with `tree`, the name of
-# the artifact that holds tree.tar, the files of the release. It runs the public
-# suite (make check) and the prumo checks on that tree, with the tag for R15.
-# With `tree` empty it does the same on a checkout.
+# The release check. Pull requests run every suite and the prumo checks through prumo.yml. This
+# workflow is called by mirror.yml with `tree`, the name of the artifact that holds tree.tar, the
+# files of the release. It runs the public suite (make check) and the prumo action on that tree,
+# with the release tag for R15. With `tree` empty it does the same on a checkout.
 
 on:
   workflow_call:
@@ -14,7 +13,7 @@ on:
         required: false
         default: ''
       tag:
-        description: The release tag. It is passed to prumo R15 as RELEASE_TAG.
+        description: The release tag. It is passed to the prumo action for R15.
         type: string
         required: false
         default: ''
@@ -75,11 +74,8 @@ jobs:
           make check
 
       - name: Run the prumo checks
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          cd "$CHECK_DIR"
-          for check in tests/prumo/test_*.sh; do
-            bash "$check"
-          done
+        uses: rolfsimoes/prumo/check@v0.12.0
+        with:
+          dir: ${{ env.CHECK_DIR }}
+          release: true
+          tag: ${{ inputs.tag }}
