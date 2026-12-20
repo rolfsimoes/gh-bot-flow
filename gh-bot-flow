@@ -369,7 +369,7 @@ read_project() {
 }
 
 mirror() {
-  local email visibility scopes secrets pr
+  local email scopes secrets pr
   local create=0 need_token=1 need_mirror=1 need_check=1
   # Look at everything first; change only after the yes.
   read_project mirror \
@@ -384,11 +384,8 @@ mirror() {
   esac
 
   PUBLIC=$ME/${REPO#*/}
-  if visibility=$(gh api "repos/$PUBLIC" --jq .visibility 2>&1); then
-    [ "$visibility" = public ] || die "$PUBLIC exists and is $visibility."
-  else
-    case $visibility in *"HTTP 404"*) create=1 ;; *) die "could not read $PUBLIC." "$visibility" ;; esac
-  fi
+  find_public
+  case $VISIBILITY in public) ;; '') create=1 ;; *) die "$PUBLIC exists and is $VISIBILITY." ;; esac
   secrets=$(gh secret list --repo "$REPO" --json name --jq '.[].name') ||
     die "could not read the secrets of $REPO."
   if [ "$NEW_TOKEN" = 0 ] && grep -qx MIRROR_TOKEN <<<"$secrets"; then need_token=0; fi
@@ -406,6 +403,12 @@ mirror() {
   say
   if [ "$create" = 1 ]; then
     say "  - create the public repository $PUBLIC"
+    if [ -n "$MOVED" ]; then
+      say "      WARNING: $PUBLIC is now the old address of $MOVED. After this, a clone with the old"
+      say "      address pushes to the public repository. 'git remote -v' shows the address of a clone."
+      say "      Run this first in each such clone, with the name of its remote:"
+      say "        git remote set-url origin https://github.com/$MOVED.git"
+    fi
   else
     ok "$PUBLIC exists and is public"
     if [ "$need_mirror" = 1 ] && gh api "repos/$PUBLIC/commits?per_page=1" --silent 2>/dev/null; then
@@ -447,6 +450,19 @@ mirror() {
     say
   fi
   finish
+}
+
+# find_public: reads the repository $PUBLIC. VISIBILITY is empty when it does not exist. GitHub answers
+# the old address of a moved repository with the new one: then $PUBLIC does not exist, and MOVED is
+# the repository that the address leads to.
+find_public() {
+  local info form='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+ (public|private|internal)$'
+  VISIBILITY='' MOVED=''
+  if ! info=$(gh api "repos/$PUBLIC" --jq '.full_name + " " + .visibility' 2>&1); then
+    case $info in *"HTTP 404"*) return 0 ;; *) die "could not read $PUBLIC." "$info" ;; esac
+  fi
+  [[ $info =~ $form ]] || die "could not read $PUBLIC." "$info"
+  if [ "$(lower "${info% *}")" = "$(lower "$PUBLIC")" ]; then VISIBILITY=${info##* }; else MOVED=${info% *}; fi
 }
 
 finish() {
@@ -778,6 +794,9 @@ import() {
     die "$link is not the public repository of $REPO." \
       "The public repository is that of the account in gh: $PUBLIC. If $link is yours, change to it: gh auth switch"
   fi
+  find_public
+  [ -z "$MOVED" ] || die "$PUBLIC is the old address of $MOVED, and there is no public repository." \
+    "To create it: gh bot-flow mirror $REPO"
   info=$(gh api "repos/$PUBLIC/pulls/$number" \
     --jq '[.state, .base.ref, .head.sha, .user.login, .changed_files, .title] | map(tostring) | join(" ")' 2>&1) ||
     die "could not read the pull request $number of $PUBLIC." "$info"
@@ -1040,7 +1059,7 @@ check_agent() {
 }
 
 check_mirror() {
-  local token='' public drafts
+  local token='' drafts
   say
   say "Mirror"
   if [ "$HAS_MIRROR" = 0 ] || { [ "$ADMIN" = true ] && [ -z "$(saved MIRROR_TOKEN)" ]; }; then
@@ -1070,16 +1089,17 @@ check_mirror() {
   check_run "$REPO" mirror.yml '' "$token" "publishing a release" \
     "If the token expired: gh bot-flow mirror $REPO --new-token"
   [ "$ADMIN" = true ] || return 0
-  public=$ME/${REPO#*/}
-  if ! look "repos/$public" .visibility; then
-    bad "$public does not exist" "Run: gh bot-flow mirror $REPO --new-token"
-  elif [ "$GOT" != public ]; then
-    bad "$public is $GOT, not public" "Change it: https://github.com/$public/settings"
+  PUBLIC=$ME/${REPO#*/}
+  find_public
+  if [ -z "$VISIBILITY" ]; then
+    bad "$PUBLIC does not exist" "Run: gh bot-flow mirror $REPO --new-token"
+  elif [ "$VISIBILITY" != public ]; then
+    bad "$PUBLIC is $VISIBILITY, not public" "Change it: https://github.com/$PUBLIC/settings"
   else
-    good "$public is public"
-    look "repos/$public/releases?per_page=100" '[.[] | select(.draft) | .tag_name] | join(" ")' || GOT=''
+    good "$PUBLIC is public"
+    look "repos/$PUBLIC/releases?per_page=100" '[.[] | select(.draft) | .tag_name] | join(" ")' || GOT=''
     drafts=$GOT
-    [ -z "$drafts" ] || note "a draft waits for you: $drafts" "Publish it: https://github.com/$public/releases"
+    [ -z "$drafts" ] || note "a draft waits for you: $drafts" "Publish it: https://github.com/$PUBLIC/releases"
   fi
 }
 

@@ -16,7 +16,7 @@ ensure_pyyaml || exit 1
 
 t_version_file_is_the_release_version() {
   setup
-  req eq "$VERSION" 0.25.1
+  req eq "$VERSION" 0.25.2
 }
 
 t_no_action_has_a_secret_or_a_credential_url_in_a_run_block_and_none_reads_secrets() {

@@ -204,7 +204,7 @@ on:
 The workflow files call bot-flow by version:
 
 ```yaml
-uses: rolfsimoes/gh-bot-flow/sync-fork@v0.25.1
+uses: rolfsimoes/gh-bot-flow/sync-fork@v0.25.2
 ```
 
 Dependabot opens one pull request for all the action updates, and keeps at most one such pull request open. Add `.github/dependabot.yml`:
@@ -257,6 +257,8 @@ Other cases:
 | Your checks do not run on the agent's pull requests | In a private project, go to *Settings > Actions > General* and allow workflows from fork pull requests |
 | The mirror fails after some months | The token expired: `gh bot-flow mirror my-org/my-app --new-token` |
 | `Open the pull request` fails and says that `dev` holds accepted commits | Run the command that its log shows, in the agent's clone |
+
+**Did the project move from your account to the organization?** GitHub still leads the old address to it. `mirror` creates the public repository at that address. From then on, a clone with the old address pushes to the public repository. `git remote -v` shows the address of a clone. Before `mirror`, run this in each such clone, with the name of its remote: `git remote set-url origin https://github.com/my-org/my-app.git`.
 
 When a release fails, fix the problem in a pull request. Then delete the tag and create it again:
 

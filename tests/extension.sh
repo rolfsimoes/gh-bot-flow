@@ -92,6 +92,35 @@ t_a_public_repository_with_files_gets_a_note() {
 t_a_private_repository_of_the_same_name_is_refused() {
   echo private >"$FAKE/public"; run mirror org/app --yes; code 1 && has "is private" && log_is ""
 }
+# A project moved from the account to the organization: GitHub redirects the old address.
+t_the_old_address_of_a_moved_project_is_not_the_public_repository() {
+  echo "org/app private" >"$FAKE/moved"; run mirror org/app --yes
+  code 0 && log_is "create secret branch put mirror.yml  put check.yml  pr " &&
+    has "ana/app is now the old address of org/app" &&
+    has "git remote -v" && has "git remote set-url origin https://github.com/org/app.git" && ! grep -q "is private" <<<"$OUT"
+}
+t_the_old_address_is_told_before_the_question() {
+  echo "org/app private" >"$FAKE/moved"; run mirror org/app; code 1 && log_is "" && has "ana/app is now the old address of org/app"
+}
+t_the_old_address_of_a_public_project_is_not_the_public_repository() {
+  echo "org/app public" >"$FAKE/moved"; run mirror org/app; has "create the public repository ana/app"
+}
+t_the_old_address_is_not_told_for_a_project_that_did_not_move() {
+  run mirror org/app; has "create the public repository ana/app" && ! grep -q "old address" <<<"$OUT"
+}
+t_a_failed_look_at_the_public_repository_stops_the_mirror() {
+  touch "$FAKE/public-403"; refused "could not read ana/app"
+}
+t_an_odd_answer_about_the_public_repository_stops_the_mirror() {
+  local answer
+  for answer in "" "null null" "org/app" "a note
+org/app private"; do
+    echo "$answer" >"$FAKE/moved"; refused "could not read ana/app" || return 1
+  done
+}
+t_the_name_of_the_public_repository_is_the_same_in_other_letters() {
+  echo "Ana/App public" >"$FAKE/moved"; run mirror org/app; has "ana/app exists and is public"
+}
 t_the_own_check_of_the_repository_is_kept() {
   cp "$ROOT/templates/check.yml" "$FAKE/main-check.yml"
   run mirror org/app --yes; code 0 && log_is "create secret branch put mirror.yml  pr "
@@ -411,6 +440,10 @@ t_import_refuses_workflow_files() {
   code 1 && has "could read the secrets" && log_is "" && ! in_org rev-parse -q --verify refs/heads/contribution-7 >/dev/null
 }
 t_import_tells_about_a_conflict() { outside; propose one uno; bring; code 1 && has "conflicts with org/app" && has "README.md" && log_is ""; }
+t_import_does_not_read_a_moved_project_by_its_old_address() {
+  outside; echo "org/app private" >"$FAKE/moved"; bring
+  code 1 && has "ana/app is the old address of org/app" && log_is ""
+}
 t_import_refuses_a_closed_pull_request() { outside; sed -i.bak 's/^open/closed/' "$FAKE/public-pr"; bring; code 1 && has "is closed"; }
 t_import_keeps_a_branch_it_did_not_make() {
   outside; in_org branch contribution-7 main; bring; code 1 && has "did not make" && log_is ""
@@ -499,6 +532,9 @@ t_check_notes_a_mirror_file_without_links() {
   working; sed -i.bak '/pull-requests: read/d' "$FAKE/main-mirror.yml"; check 0 "cannot mark contributions as merged"
 }
 t_check_finds_a_check_file_the_mirror_cannot_call() { working; echo "on: push" >"$FAKE/main-check.yml"; check 1 "cannot be called by the mirror"; }
+t_check_finds_that_the_public_address_leads_to_a_moved_project() {
+  working; echo "org/app private" >"$FAKE/moved"; check 1 "ana/app does not exist" && ! grep -q "is private" <<<"$OUT"
+}
 t_check_finds_a_missing_public_repository() { working; rm "$FAKE/public"; check 1 "ana/app does not exist"; }
 t_check_says_what_the_account_cannot_see() {
   working; echo "org/app Organization false false main true true" >"$FAKE/info"; rm "$FAKE/fork-admin"

@@ -48,7 +48,10 @@ case $all in
     case $GH_TOKEN in weak*) no "Resource not accessible" 403 ;; *) no "$(cat "$FAKE/refs")" "$(cat "$FAKE/refs")" ;; esac ;;
   "api repos/org/app --jq "*) cat "$FAKE/info" ;;
   "api repos/ana/app --jq [.full_name"*) echo "ana/app User false true main false true" ;;
-  "api repos/ana/app --jq "*) has public && cat "$FAKE/public" || no "Not Found" 404 ;;
+  # moved: the project left ana for org, so GitHub answers the old address with the new repository
+  "api repos/ana/app --jq .full_name"*) mine
+    has public-403 && no "Forbidden" 403
+    if has moved; then cat "$FAKE/moved"; elif has public; then echo "ana/app $(cat "$FAKE/public")"; else no "Not Found" 404; fi ;;
   "api repos/ana/app/commits?per_page=1 "*) has files || no "Git Repository is empty." 409 ;;
   "api repos/org/app/contents/"*)
     f=${2#repos/org/app/contents/}; f=${f%%\?*}; ref=${2##*=}
@@ -64,7 +67,7 @@ case $all in
   "secret list "*) cat "$FAKE/secrets" ;;
   "secret set MIRROR_TOKEN --repo org/app") cat >"$FAKE/saved"; echo MIRROR_TOKEN >>"$FAKE/secrets"; log "secret" ;;
   "repo view "*) has folder && cat "$FAKE/folder" || echo org/app ;;
-  "repo create ana/app --public") echo public >"$FAKE/public"; log "create" ;;
+  "repo create ana/app --public") rm -f "$FAKE/moved"; echo public >"$FAKE/public"; log "create" ;;
   "api repos/org/app/git/ref/heads/bot-flow-mirror --silent") has branch || no "Not Found" 404 ;;
   "api repos/org/app/git/ref/heads/main --jq .object.sha") echo abc ;;
   # the branch and the pull request of the AGENTS.md section, made with the login of the user
