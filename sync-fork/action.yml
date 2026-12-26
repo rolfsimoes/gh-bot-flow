@@ -1,9 +1,26 @@
 name: Sync fork
-description: Moves a branch of the fork to the pushed commit, and brings dev to it when no work is lost.
+description: Moves a branch of the fork to the pushed commit, and leaves in dev only the work that is not accepted yet.
 
-# Only API calls, no checkout: a fork shares the commits of its upstream, so a
-# fork branch can point to a commit made upstream. When the fork token is
-# empty, there is no fork sync. Every value comes in as an input.
+# No checkout: a fork shares the commits of its upstream, so an API call can
+# point a fork branch to a commit made upstream. When the fork token is empty,
+# there is no fork sync. Every value comes in as an input.
+#
+# After the default branch, it looks at dev of the fork. The accepted heads are
+# the heads of the merged pull requests of the fork owner into the default
+# branch, from bot-flow-pr and from dev (versions before 0.27.0).
+# - dev has no commits of its own: it moves forward, never forced.
+# - dev is at an accepted head: it is reset to the default branch.
+# - dev holds an accepted head and newer commits: only the newer ones are
+#   replayed on the default branch. This is the only case that needs git. It
+#   works in a repository of its own, which is gone at the end.
+# - dev has an open pull request, or commits of its own and no accepted head:
+#   it stays as it is.
+#
+# The reset and the replay move dev only when it is still at the commit that was
+# read, so a push made meanwhile is never lost. With a conflict, a merge commit
+# in the new work, other files after the replay, or an update that the fork
+# refused, dev stays, and a warning comes with the commands that fix it in a
+# clone. A read or a fetch that fails stops the job before dev changes.
 
 inputs:
   fork-token:
@@ -50,14 +67,18 @@ runs:
         fi
         # fork_api ARGS: gh api with the fork token; GH_TOKEN stays the upstream one.
         fork_api() { GH_TOKEN=$FORK_TOKEN gh api "$@"; }
+        # fork_git ARGS: git with the fork token, for the calls that reach GitHub.
+        fork_git() { GH_TOKEN=$FORK_TOKEN git "$@"; }
+        # die TEXT: ends the job with an error.
+        die() { echo "::error::$1"; exit 1; }
         owner=$(fork_api user --jq .login)
         fork="$owner/$REPO_NAME"
 
         # move_branch NAME: points the fork branch to SHA, never forced. Right after a push the fork may
         # not see the new commit yet ("Object does not exist"); then it tries again for up to a minute.
         move_branch() {
-          local try err
-          for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+          local err
+          for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
             if err=$(fork_api -X PATCH "repos/$fork/git/refs/heads/$1" \
               -f "sha=$SHA" -F force=false --silent 2>&1); then
               return 0
@@ -94,56 +115,221 @@ runs:
 
         [ "$BRANCH" = "$DEFAULT_BRANCH" ] || exit 0
 
-        # dev comes to the new commit in two cases: its last pull request was merged and nothing was
-        # pushed since (forced), or it has no commits of its own (not forced).
+        # drop_at NAME SHA NUMBER: deletes the branch NAME of the fork, only when it is at SHA, the head of the
+        # merged pull request NUMBER. Any doubt leaves the branch, with a warning.
+        drop_at() {
+          local now
+          if ! now=$(branch_sha "$1"); then
+            echo "::warning::Could not read $1 of $fork. It stays."
+            return 0
+          fi
+          [ -n "$now" ] || return 0
+          if [ "$now" != "$2" ]; then
+            echo "::warning::$1 of $fork has commits after its merged pull request #$3. It stays."
+            return 0
+          fi
+          if fork_api graphql -f "query=$query" -f "id=$id" -f "name=refs/heads/$1" -f "before=$2" \
+            -f after=0000000000000000000000000000000000000000 --silent; then
+            echo "Deleted $1 of $fork."
+          else
+            echo "::warning::Could not delete $1 of $fork. It stays."
+          fi
+        }
+        # drop_hotfixes: after a pull request from bot-flow-hotfix/NAME of the fork owner was merged, that
+        # copy goes away, and the agent's branch hotfix/NAME too, each only when it is still at the merged
+        # head, and only for the newest such pull request of that name. The work on dev goes on.
+        drop_hotfixes() {
+          local q list name sha number seen=" "
+          q="state=closed&base=$DEFAULT_BRANCH&sort=updated&direction=desc&per_page=100"
+          if ! list=$(gh api "repos/$UPSTREAM/pulls?$q" --jq ".[] | select(.merged_at != null)
+            | select(.head.label // \"\" | startswith(\"$owner:bot-flow-hotfix/\"))
+            | \"\(.head.ref) \(.head.sha) \(.number)\""); then
+            echo "::warning::Could not read the merged pull requests of $UPSTREAM. Hotfix branches stay."
+            return 0
+          fi
+          [ -n "$list" ] || return 0
+          if ! id=$(fork_api "repos/$fork" --jq .node_id); then
+            echo "::warning::Could not read $fork. Hotfix branches stay."
+            return 0
+          fi
+          # shellcheck disable=SC2016
+          query='mutation($id:ID!,$name:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){updateRefs(input:{repositoryId:$id,refUpdates:[{name:$name,beforeOid:$before,afterOid:$after,force:true}]}){clientMutationId}}'
+          while read -r name sha number; do
+            [[ $name =~ ^bot-flow-hotfix/[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || continue
+            [[ $seen != *" $name "* ]] || continue
+            seen="$seen$name "
+            drop_at "$name" "$sha" "$number"
+            drop_at "${name#bot-flow-}" "$sha" "$number"
+          done <<<"$list"
+        }
+        drop_hotfixes
+
+        # reset_dev COMMIT: dev of the fork goes to COMMIT by force. The update names the commit that was
+        # read: GitHub moves dev only when dev is still there, so a push made meanwhile is kept.
+        reset_dev() {
+          local id query err dev_now
+          id=$(fork_api "repos/$fork" --jq .node_id) || die "Could not read $fork."
+          # shellcheck disable=SC2016
+          query='mutation($id:ID!,$name:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){updateRefs(input:{repositoryId:$id,refUpdates:[{name:$name,beforeOid:$before,afterOid:$after,force:true}]}){clientMutationId}}'
+          if ! err=$(fork_api graphql -f "query=$query" -f "id=$id" -f name=refs/heads/dev \
+            -f "before=$dev_sha" -f "after=$1" --silent 2>&1); then
+            # The text of the API does not say why, so dev is read again. A failed read is an error too.
+            # When dev is at COMMIT, the update was made and only its answer was lost.
+            dev_now=$(branch_sha dev) || dev_now=$dev_sha
+            if [ "$dev_now" = "$dev_sha" ]; then
+              echo "$err" >&2
+              die "Could not update $fork dev."
+            elif [ "$dev_now" != "$1" ]; then
+              echo "dev moved; left as is."
+              echo "$moved"
+              return 0
+            fi
+          fi
+          echo "dev reset to $DEFAULT_BRANCH ($1)."
+        }
+        moved="::warning::dev moved meanwhile and still holds accepted commits. Run this job again."
+
+        # Read once: the checks, the replay and the guard of each update all use this sha.
         dev_sha=$(branch_sha dev)
         [ -n "$dev_sha" ] || exit 0
         if [ "$dev_sha" = "$SHA" ]; then
           echo "dev is already at $DEFAULT_BRANCH ($SHA)."
           exit 0
         fi
-        open=$(gh api "repos/$UPSTREAM/pulls?state=open&head=$owner:dev" --jq length)
+        open=$(gh api "repos/$UPSTREAM/pulls?state=open&head=$owner:dev" --jq length) \
+          || die "Could not read the open pull requests of $UPSTREAM."
         if [ "$open" != "0" ]; then
           echo "dev has an open pull request; left as is."
           exit 0
         fi
-        # Only pull requests into this branch count: what another branch took is not here. The newest ones
-        # are enough, since dev starts again after each merge.
-        q="state=closed&head=$owner:dev&base=$DEFAULT_BRANCH&sort=updated&direction=desc&per_page=100"
-        merged=$(gh api "repos/$UPSTREAM/pulls?$q" --jq '.[] | select(.merged_at != null) | .head.sha')
-        if ! grep -qx "$dev_sha" <<<"$merged"; then
-          # The API refuses this update when dev has commits of its own, so none can be lost.
-          rc=0
-          move_branch dev || rc=$?
-          if [ "$rc" = 2 ]; then
-            echo "dev has commits of its own; left as is."
-          elif [ "$rc" != 0 ]; then
-            echo "::error::Could not update $fork dev."
-            exit 1
-          else
-            echo "dev moved to $DEFAULT_BRANCH ($SHA)."
-          fi
+        # The accepted heads, the newest first, as lines "MERGED_AT HEAD SQUASH". Only pull requests into
+        # this branch count: what another branch took is not here. One page of each is enough: the newest
+        # head covers the older ones, and dev starts again after each merge.
+        merged=""
+        for ref in bot-flow-pr dev; do
+          q="state=closed&head=$owner:$ref&base=$DEFAULT_BRANCH&sort=updated&direction=desc&per_page=100"
+          list=$(gh api "repos/$UPSTREAM/pulls?$q" --jq '.[] | select(.merged_at != null)
+            | "\(.merged_at) \(.head.sha) \(.merge_commit_sha // "none")"') \
+            || die "Could not read the closed pull requests of $UPSTREAM."
+          merged+=$list$'\n'
+        done
+        merged=$(LC_ALL=C sort -r <<<"$merged")
+        if grep -Fq " $dev_sha " <<<"$merged"; then
+          reset_dev "$SHA"
           exit 0
         fi
-        # The forced update names the commit that was read: GitHub moves dev only when dev is still
-        # there, so a push made meanwhile is kept.
-        if ! id=$(fork_api "repos/$fork" --jq .node_id); then
-          echo "::error::Could not read $fork."
-          exit 1
+
+        # The API refuses this update when dev has commits of its own, so none can be lost.
+        rc=0
+        move_branch dev || rc=$?
+        if [ "$rc" = 0 ]; then
+          echo "dev moved to $DEFAULT_BRANCH ($SHA)."
+          exit 0
         fi
-        query='mutation($id:ID!,$name:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){updateRefs(input:{repositoryId:$id,refUpdates:[{name:$name,beforeOid:$before,afterOid:$after,force:true}]}){clientMutationId}}'
-        if ! err=$(fork_api graphql -f "query=$query" -f "id=$id" -f name=refs/heads/dev \
-          -f "before=$dev_sha" -f "after=$SHA" --silent 2>&1); then
-          # The text of the API does not say why, so dev is read again. A failed read is an error too.
-          # When dev is at SHA, the update was made and only its answer was lost.
-          dev_now=$(branch_sha dev) || dev_now=$dev_sha
-          if [ "$dev_now" = "$dev_sha" ]; then
-            echo "$err" >&2
-            echo "::error::Could not update $fork dev."
-            exit 1
-          elif [ "$dev_now" != "$SHA" ]; then
-            echo "dev moved; left as is."
+        [ "$rc" = 2 ] || die "Could not update $fork dev."
+        if [ -z "$merged" ]; then
+          echo "dev has commits of its own; left as is."
+          exit 0
+        fi
+
+        # From here git decides, in a repository of this job with a git config of its own: gh writes the
+        # credential helper there, and nothing of the runner (hooks, signing, cleanup of messages) changes
+        # the result.
+        work=$(mktemp -d "$RUNNER_TEMP/sync-fork.XXXXXX")
+        trap 'rm -rf "$work"' EXIT
+        export GIT_CONFIG_GLOBAL=$work/gitconfig GIT_CONFIG_NOSYSTEM=1
+        git init -q -b work --template= "$work/repo"
+        cd "$work/repo"
+        git config maintenance.auto false
+        # Files are taken as they are in the commits, with no change of line ends and no filter.
+        mkdir -p .git/info
+        echo '* -text !filter !ident !working-tree-encoding' >.git/info/attributes
+        # git asks gh for the credential; gh reads the token from GH_TOKEN.
+        GH_TOKEN=$FORK_TOKEN gh auth setup-git || die "Could not set up the git credential of the fork token."
+        fork_url="https://github.com/$fork.git"
+        # The branch as it is now, not SHA: a pull request merged after SHA may be in the list above.
+        fork_git fetch -q --no-tags "https://github.com/$UPSTREAM.git" "refs/heads/$DEFAULT_BRANCH" \
+          || die "Could not fetch $DEFAULT_BRANCH of $UPSTREAM."
+        main=$(git rev-parse FETCH_HEAD)
+        fork_git fetch -q --no-tags "$fork_url" "$dev_sha" || die "Could not fetch dev of $fork."
+
+        # holds HEAD SHA: true when HEAD holds the commit SHA; false too when no one knows SHA.
+        holds() { git merge-base --is-ancestor "$2" "$1" 2>/dev/null; }
+
+        # The newest accepted commit that dev still holds: upstream has the squash of its pull request and
+        # not the commit itself, and dev did not take the squash by a merge. It is the accepted head, or the
+        # last commit that dev shares with it: the button "Update branch" of a pull request puts a merge of
+        # upstream on top of the head, and dev does not have that merge. Only the newest head is fetched.
+        accepted="" fetched=0
+        while read -r _ sha squash; do
+          if ! holds "$main" "$squash" || holds "$dev_sha" "$squash"; then continue; fi
+          if [ "$fetched" = 0 ] && ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+            fork_git fetch -q --no-tags "$fork_url" "$sha" 2>/dev/null || true
+          fi
+          fetched=1
+          shared=$(git merge-base "$dev_sha" "$sha" 2>/dev/null) || continue
+          if ! holds "$main" "$shared"; then
+            accepted=$shared
+            break
+          fi
+        done <<<"$merged"
+        if [ -z "$accepted" ]; then
+          echo "dev has commits of its own; left as is."
+          exit 0
+        fi
+
+        # by_hand REASON [COMMANDS]: stops with a warning, and with the commands that fix dev in the clone
+        # of the agent: those of the replay, if none are given. They are one line, so that a failure stops
+        # the rest, and the lease takes only the dev that was read here.
+        by_hand() {
+          local replay="git rebase --onto upstream/$DEFAULT_BRANCH $accepted dev && git push --force-with-lease=refs/heads/dev:$dev_sha origin dev:refs/heads/dev"
+          echo "To fix dev by hand, run this line in your clone, where origin is the fork and upstream is"
+          echo "$UPSTREAM:"
+          echo "  git fetch origin && git fetch upstream && git switch dev && git merge --ff-only origin/dev && ${2:-$replay}"
+          echo "If it stops at a conflict: solve it, finish that step, then run the last command."
+          echo "::warning::dev holds accepted commits, and $1. It was not changed."
+          exit 0
+        }
+
+        # Replay the commits after the accepted head on upstream, and update dev.
+        # A replay leaves merge commits out, with what was edited only in them: here upstream is merged.
+        [ "$(git rev-list --count --min-parents=2 "$accepted..$dev_sha")" = 0 ] \
+          || by_hand "the new work has a merge commit" \
+            "git merge --no-edit upstream/$DEFAULT_BRANCH && git push origin dev:refs/heads/dev"
+        # The committer is the one who makes the new commits: this job. The author stays.
+        export GIT_COMMITTER_NAME="github-actions[bot]"
+        export GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+        git checkout -q --detach "$dev_sha"
+        # The output holds messages of commits, which the runner could take as commands: it is not shown.
+        if ! git rebase --empty=drop --onto "$main" "$accepted" >"$work/rebase.log" 2>&1; then
+          [ -z "$(git ls-files --unmerged)" ] \
+            || by_hand "the new commit $(git rev-parse REBASE_HEAD) has a conflict with $DEFAULT_BRANCH"
+          by_hand "the new ones could not be replayed on $DEFAULT_BRANCH"
+        fi
+        new=$(git rev-parse HEAD)
+        # When upstream has the files of the accepted head, the replay must give the files of dev.
+        if [ "$(git rev-parse "$main^{tree}")" = "$(git rev-parse "$accepted^{tree}")" ] \
+          && [ "$(git rev-parse "$new^{tree}")" != "$(git rev-parse "$dev_sha^{tree}")" ]; then
+          by_hand "the replay of the new ones gave other files"
+        fi
+        if [ "$new" = "$main" ]; then
+          reset_dev "$main"
+          exit 0
+        fi
+        if ! fork_git push -q --force-with-lease=refs/heads/dev:"$dev_sha" "$fork_url" "$new:refs/heads/dev"; then
+          # When dev is at the new commit, the push was made and only its answer was lost.
+          dev_now=$(branch_sha dev) || die "Could not update $fork dev, nor read it again."
+          [ "$dev_now" != "$dev_sha" ] || by_hand "the fork refused the update"
+          if [ "$dev_now" != "$new" ]; then
+            echo "$moved"
             exit 0
           fi
         fi
-        echo "dev reset to $DEFAULT_BRANCH ($SHA)."
+        count=$(git rev-list --count "$main..$new")
+        newer="$count newer ones"
+        [ "$count" != 1 ] || newer="newer one"
+        echo "dev held accepted commits. Now it holds only the $newer."
+        echo "  old dev: $dev_sha"
+        echo "  new dev: $new"
+        echo "To bring a clone in line (origin is the fork), with the commits you did not push kept on top:"
+        echo "  git fetch origin && git rebase --onto origin/dev $dev_sha dev"

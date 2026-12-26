@@ -1,7 +1,6 @@
 # Set up an agent by hand
 
-`gh bot-flow init OWNER/REPO` does all of this page, except the daily work at the end. Use the steps
-below to do it without the command, or to find what is missing.
+`gh bot-flow init OWNER/REPO` does all of this page, except the agent's daily work at the end. Use the steps below to do it without the command, or to find what is missing.
 
 You need your project in a GitHub organization, and a second GitHub account for the agent.
 
@@ -10,7 +9,7 @@ You need your project in a GitHub organization, and a second GitHub account for 
 ```mermaid
 sequenceDiagram
   accTitle: What gh bot-flow init does, step by step
-  accDescr: You run the command and it gives you a link. You create the token in the browser, signed in as the agent's account, and paste it. The command gives the agent the Triage role, forks your project, saves the token in the fork and in your project, creates the branch dev with the workflows, and opens the first pull request, which you accept.
+  accDescr: You run the command and it gives you a link. You create the token in the browser, signed in as the agent's account, and paste it. The command gives the agent the Triage role, forks your project, saves the token in your project, creates the branch dev with the workflow, and opens the first pull request, which you accept.
   autonumber
   actor you as You, the human
   participant init as gh bot-flow init
@@ -26,46 +25,45 @@ sequenceDiagram
   you->>init: paste the token
   init->>project: give the agent the Triage role
   project->>fork: fork
-  init->>fork: save the token
   init->>project: save the token
-  init->>fork: create dev with the workflows
+  init->>fork: create dev with the workflow
   fork->>project: first pull request
   you->>project: accept
 ```
 
 ## 1. Make the fork
 
-Give the agent's account the *Triage* role in your project, and no more. Then sign in as the agent
-and fork the project. In the fork, open the *Actions* tab and enable the workflows.
+Give the agent's account the *Triage* role in your project, and no more. Then sign in as the agent and fork the project.
 
 ## 2. Create the token
 
-Still as the agent,
-[create a token](https://github.com/settings/tokens/new?scopes=repo,workflow&description=bot-flow)
-with the scopes `repo` and `workflow`. Save the same token as a secret in two places, under
-*Settings > Secrets and variables > Actions*:
+Still as the agent, [create a token](https://github.com/settings/tokens/new?scopes=repo,workflow&description=bot-flow) with the scopes `repo` and `workflow`. Save it as a secret in your project, under *Settings > Secrets and variables > Actions*:
 
 | Where | Signed in as | Name of the secret |
 |---|---|---|
-| the agent's fork | the agent | `UPSTREAM_PR_TOKEN` |
 | your project | you | `FORK_SYNC_TOKEN` |
 
 ## 3. Add the workflow files
 
-In the fork, create the branch `dev` and add these two files, with the same names, in the folder
-`.github/workflows/`:
+In the fork, create the branch `dev` and add this file, with the same name, in the folder `.github/workflows/`:
 
-- [`upstream-pr.yml`](../templates/workflows/upstream-pr.yml)
 - [`sync-fork.yml`](../templates/workflows/sync-fork.yml)
 
 Add the section of [`agents-section.md`](../templates/agents-section.md) at the end of `AGENTS.md`, at the
 top of the project. If the project has no `AGENTS.md`, create it. A `CLAUDE.md` with the line
 `@AGENTS.md` makes Claude Code read the same file.
 
-Push `dev`. A minute later, your project has its first pull request from the agent. Accept it, and
-the flow is on.
+Push `dev`, and open the first pull request from it. Accept it, and the flow is on.
 
 ## The agent's daily work
+
+The agent needs the extension in its own `gh`, signed in as the agent:
+
+```bash
+gh extension install rolfsimoes/gh-bot-flow
+```
+
+`init` runs as you. `ready` and `release` run as the agent.
 
 When you accept a pull request, `dev` is moved to the new state of your project. So, before new work,
 the agent takes the updated `dev`. Commits that were not pushed are kept:
@@ -75,4 +73,10 @@ git switch dev
 git pull --rebase
 ```
 
-Then it works, commits and pushes `dev`.
+Then it works, commits and pushes `dev`, at any time. A push opens no pull request. When another agent or person, who did not write the work, has read the last commit and found nothing to fix, the agent hands it over:
+
+```bash
+gh bot-flow ready $(git rev-parse HEAD)
+```
+
+You get one pull request that is ready, and new work joins it until you accept it. For an urgent fix, the agent uses a branch `hotfix/NAME` instead. When you ask for a release, the agent runs `gh bot-flow release v1.2.0` before it gives you the tag command. The [reference](reference.md) says what each command checks.

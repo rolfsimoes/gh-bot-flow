@@ -13,7 +13,8 @@ UF=$WFDIR/upstream-pr.yml
 MF=$WFDIR/mirror.yml
 PF=$WFDIR/prumo.yml
 CF=$WFDIR/check.yml
-ALL_WF=("$SF" "$UF" "$MF" "$PF")
+# UF is the path of the old caller of upstream-pr: it is gone, and a test says so.
+ALL_WF=("$SF" "$MF" "$PF")
 # The actions: the steps of the flow, one folder each. The workflows above are the callers.
 ACT_SF=$ROOT/sync-fork/action.yml
 ACT_UF=$ROOT/upstream-pr/action.yml
@@ -23,7 +24,7 @@ ACT_MP=$ROOT/mirror-push/action.yml
 ALL_ACT=("$ACT_SF" "$ACT_UF" "$ACT_PF" "$ACT_MT" "$ACT_MP")
 # The callers for other repos.
 TWFDIR=$ROOT/templates/workflows
-ALL_TPL=("$TWFDIR/sync-fork.yml" "$TWFDIR/upstream-pr.yml" "$TWFDIR/mirror.yml" "$TWFDIR/prumo.yml")
+ALL_TPL=("$TWFDIR/sync-fork.yml" "$TWFDIR/mirror.yml" "$TWFDIR/prumo.yml")
 DEP=$ROOT/.github/dependabot.yml
 TDEP=$ROOT/templates/dependabot.yml
 
@@ -111,8 +112,9 @@ tpls_exist() {
   done
 }
 
-# mir_runs: the run blocks of the two mirror actions.
+# mir_runs: the script of the left-out files, then the run blocks of the two mirror actions.
 mir_runs() {
+  [ ! -f "$ROOT/mirror-tree/public-files.sh" ] || cat "$ROOT/mirror-tree/public-files.sh"
   run_blocks "$ACT_MT"
   run_blocks "$ACT_MP"
 }
@@ -153,7 +155,7 @@ jobs = doc['jobs']
 RT = os.environ['RUNNER_TEMP']
 ROOT = ctx.get('root') or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(wf))))
 results, jouts, genv = {}, {}, {}
-SC = {'steps': {}, 'inputs': None}
+SC = {'steps': {}, 'inputs': None, 'apath': ''}
 first = [0]
 cur_ok = [True]
 DEFAULTS = {'github.event.repository.owner.type': 'Organization'}
@@ -254,7 +256,7 @@ def local_action(step, u, w):
     ins = {k: sub((v or {}).get('default', '')) for k, v in (act.get('inputs') or {}).items()}
     ins.update(w)
     saved = dict(SC)
-    SC.update(steps={}, inputs=ins)
+    SC.update(steps={}, inputs=ins, apath=os.path.dirname(path))
     print('[dry] action %s: ran' % u)
     rc = run_steps(act['runs']['steps'], {})
     outs = {k: sub((v or {}).get('value', '')) for k, v in (act.get('outputs') or {}).items()}
@@ -286,6 +288,8 @@ def run_steps(steps, jenv):
         # The work tree and CHECK_DIR of a real runner never reach a step: the dry run has its own.
         env = {k: v for k, v in os.environ.items() if k != 'CHECK_DIR'}
         env['GITHUB_WORKSPACE'] = ctx['cwd']
+        if SC['apath']:
+            env['GITHUB_ACTION_PATH'] = SC['apath']
         env.update(jenv)
         env.update(genv)
         for k, v in (step.get('env') or {}).items():
@@ -371,10 +375,16 @@ dcommit() {
 
 # dry_setup OWNER/NAME: org work tree (main: c1, c2), an empty bare repo for the fork that shares
 # the org objects (as a GitHub fork does), a stub gh, a fresh RUNNER_TEMP. The stub answers, for the
-# token PUSH: `api user`, the fork refs (matching-refs, PATCH with force); for the token ghtoken:
-# the pull request lists.
+# token PUSH (logged as "fork"): `api user`, the fork refs (matching-refs, PATCH, GraphQL updateRefs),
+# `auth setup-git`; for PUSH and for ghtoken (logged as "repo"): the pull request lists of the
+# project. It logs "GH fork|repo|none|other ARGS" in $GHLOG, never the value of a token. A list is
+# filtered by the head= and the base= of its query (an entry with no head.ref is from dev, one with no
+# base.ref is into the base of the query). STUB_OPEN and STUB_CLOSED are the lists (JSON),
+# STUB_FAIL (a list of: open closed) makes that read fail. A call it has no answer for fails with
+# "no answer for".
 dry_setup() {
   setup
+  unset GIT_CONFIG_COUNT
   export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
   ORGW=$T/org
   REMOTE=$T/remote.git
@@ -396,7 +406,9 @@ dry_setup() {
   export GHLOG
   cat >"$T/bin/gh" <<'SH'
 #!/usr/bin/env bash
-echo "GH ${GH_TOKEN:-} $*" >>"$GHLOG"
+case "${GH_TOKEN:-}" in PUSH) tok=fork ;; ghtoken) tok=repo ;; '') tok=none ;; *) tok=other ;; esac
+echo "GH $tok $*" >>"$GHLOG"
+if [ "$1 ${2:-}" = "auth setup-git" ]; then [ "$tok" != none ] || exit 1; exit 0; fi
 [ "$1" = api ] || exit 98
 shift
 path= jq= method=GET sha= force= gquery= gid= gname= gbefore= gafter=
@@ -417,13 +429,26 @@ while [ $# -gt 0 ]; do
   shift
 done
 refs="repos/$STUB_FORK/git"
-case "${GH_TOKEN:-} $method $path" in
-  "PUSH GET user") json='{"login":"'"$STUB_OWNER"'"}' ;;
-  "PUSH GET repos/$STUB_FORK") json='{"node_id":"R_kgDOstub"}' ;;
+# filt JSON: the pull requests that the head= and the base= of the query keep.
+filt() {
+  local j=$1 h b
+  h=$(sed -n 's/.*[?&]head=\([^&]*\).*/\1/p' <<<"$path")
+  b=$(sed -n 's/.*[?&]base=\([^&]*\).*/\1/p' <<<"$path")
+  h=${h//%3A/:}
+  if [ -n "$h" ]; then j=$(jq -c --arg h "${h#*:}" 'map(select((.head.ref // "dev") == $h))' <<<"$j"); fi
+  if [ -n "$b" ]; then j=$(jq -c --arg b "$b" 'map(select((.base.ref // $b) == $b))' <<<"$j"); fi
+  printf '%s\n' "$j"
+}
+fail() {
+  [[ " ${STUB_FAIL:-} " != *" $1 "* ]] || { echo "gh: stub failure of $1 (HTTP 500)" >&2; exit 1; }
+}
+case "$tok $method $path" in
+  "fork GET user") json='{"login":"'"$STUB_OWNER"'"}' ;;
+  "fork GET repos/$STUB_FORK") json='{"node_id":"R_kgDOstub"}' ;;
   # GraphQL updateRefs: moves the ref only when it is at `before`; a commit the fork lacks, or a
   # rewind without force, is an error with the vague text of GitHub. STUB_DEV_AT_UPDATE: a push to
   # dev that lands when the update is asked for. STUB_DEV_ERR: the update of dev is refused.
-  "PUSH "*" graphql")
+  "fork "*" graphql")
     if [ "$gname" = refs/heads/dev ] && [ -n "${STUB_DEV_AT_UPDATE:-}" ]; then
       git -C "$REMOTE" update-ref refs/heads/dev "$STUB_DEV_AT_UPDATE"
     fi
@@ -433,6 +458,14 @@ case "${GH_TOKEN:-} $method $path" in
     fi
     old=$(git -C "$REMOTE" rev-parse -q --verify "$gname" 2>/dev/null) || old=
     ok=1
+    # An afterOid of zeros deletes the ref, only when it is at `before`.
+    if [[ $gquery == *updateRefs* ]] && [ "$gafter" = 0000000000000000000000000000000000000000 ]; then
+      [ "$gid" = R_kgDOstub ] && [ -n "$old" ] && [ "$old" = "$gbefore" ] && { [[ $gname == refs/heads/hotfix/* ]] || [[ $gname == refs/heads/bot-flow-hotfix/* ]]; } \
+        || { echo "gh: Something went wrong while executing your query. (HTTP 200)" >&2; exit 1; }
+      git -C "$REMOTE" update-ref -d "$gname"
+      printf '%s\n' '{"data":{"updateRefs":{"clientMutationId":null}}}'
+      exit 0
+    fi
     [[ $gquery == *updateRefs* ]] && [ "$gid" = R_kgDOstub ] && [ -n "$old" ] \
       && [ "$old" = "$gbefore" ] && git -C "$REMOTE" cat-file -e "$gafter^{commit}" 2>/dev/null \
       && { [[ $gquery == *"force:true"* ]] || git -C "$REMOTE" merge-base --is-ancestor "$old" "$gafter"; } \
@@ -441,7 +474,7 @@ case "${GH_TOKEN:-} $method $path" in
     git -C "$REMOTE" update-ref "$gname" "$gafter"
     json='{"data":{"updateRefs":{"clientMutationId":null}}}' ;;
   # STUB_FORK_GONE: the update of dev fails, and after it dev cannot be read.
-  "PUSH GET $refs/matching-refs/heads/"*)
+  "fork GET $refs/matching-refs/heads/"*)
     if [ -e "$T_LAG.gone" ]; then echo "gh: Server Error" >&2; exit 1; fi
     name=${path#"$refs/matching-refs/"}
     json=$(git -C "$REMOTE" for-each-ref --format='%(refname) %(objectname)' "refs/$name" \
@@ -450,7 +483,7 @@ case "${GH_TOKEN:-} $method $path" in
     if [ "$name" = heads/dev ] && [ -n "${STUB_DEV_PUSH:-}" ]; then
       git -C "$REMOTE" update-ref refs/heads/dev "$STUB_DEV_PUSH"
     fi ;;
-  "PUSH PATCH $refs/refs/heads/"*)
+  "fork PATCH $refs/refs/heads/"*)
     ref=${path#"$refs/"}
     n=$(cat "$T_LAG" 2>/dev/null || echo 0)
     if [ "$n" -gt 0 ]; then
@@ -467,21 +500,14 @@ case "${GH_TOKEN:-} $method $path" in
     fi
     git -C "$REMOTE" update-ref "$ref" "$sha"
     json='{}' ;;
-  "ghtoken GET "*state=open*)
-    json=${STUB_OPEN:-[]}
-    if [[ $path == *"&base="* ]]; then
-      b=${path#*&base=}
-      json=$(jq -c --arg b "${b%%&*}" 'map(select(.base.ref == $b))' <<<"$json")
-    fi ;;
-  # A closed pull request with no base.ref is one into the branch that the query names.
-  "ghtoken GET "*state=closed*)
-    json=${STUB_CLOSED:-[]}
-    if [[ $path == *"&base="* ]]; then
-      b=${path#*&base=}
-      json=$(jq -c --arg b "${b%%&*}" 'map(select((.base.ref // $b) == $b))' <<<"$json")
-    fi
+  "repo GET "*state=open*|"fork GET "*state=open*)
+    fail open
+    json=$(filt "${STUB_OPEN:-[]}") ;;
+  "repo GET "*state=closed*|"fork GET "*state=closed*)
+    fail closed
+    json=$(filt "${STUB_CLOSED:-[]}")
     if [[ $path == *"per_page=1" ]]; then json=$(jq -c '.[:1]' <<<"$json"); fi ;;
-  *) echo "gh: Bad credentials (HTTP 401)" >&2; exit 1 ;;
+  *) echo "gh: Bad credentials (HTTP 401): no answer for $tok $method $path" >&2; exit 1 ;;
 esac
 if [ -n "$jq" ]; then printf '%s\n' "$json" | jq -r "$jq"; else printf '%s\n' "$json"; fi
 SH
@@ -525,6 +551,12 @@ FORK=bot/r
 sync_dry() {
   local b=$1
   shift
+  # a git call of the action reaches the local repos only (the replay tests set their own)
+  if [ -z "${GIT_CONFIG_COUNT:-}" ]; then
+    export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0="url.$REMOTE.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/$FORK.git" \
+      GIT_CONFIG_KEY_1="url.$ORGW.insteadOf" GIT_CONFIG_VALUE_1="https://github.com/$ORG/r.git"
+  fi
   dry "$SF" "github.ref_name=$b" github.event.repository.default_branch=main \
     github.event.repository.name=r github.repository="$ORG/r" github.token=ghtoken \
     "github.sha=$(git -C "$ORGW" rev-parse HEAD)" secrets.FORK_SYNC_TOKEN=PUSH "$@"
@@ -537,177 +569,49 @@ dev_fixture() {
   DEV=$(remote_ref refs/heads/dev)
 }
 
-# ----- upstream-pr.yml -----
+# ----- upstream-pr: the action that does nothing -----
 
-# upstream_dry [KEY=VALUE...]: the upstream-pr workflow for a push to dev in a fork of bot.
+# upstream_dry [INPUT=VALUE...]: a one-job workflow that calls ./upstream-pr with those inputs.
 upstream_dry() {
-  dry "$UF" github.event.repository.fork=true github.repository_owner=bot github.token=ghtoken \
-    secrets.UPSTREAM_PR_TOKEN=PRTOKEN "$@"
+  local f=$T/upstream.yml kv
+  {
+    printf 'name: upstream\njobs:\n  pr:\n    runs-on: ubuntu-latest\n    steps:\n'
+    printf '      - uses: ./upstream-pr\n'
+    [ $# -eq 0 ] || printf '        with:\n'
+    for kv in "$@"; do printf '          %s: "%s"\n' "${kv%%=*}" "${kv#*=}"; done
+  } >"$f"
+  dry "$f"
 }
 
-# ----- upstream-pr: a dev that still holds accepted commits -----
+# ----- sync-fork: a dev that still holds accepted commits -----
 
 UPSTREAM=$ORG/r
 
-# repair_setup: dry_setup, then the world of the repair tests. ORGW is the organization repo (main:
+# repair_setup: dry_setup, then the world of the replay tests. ORGW is the organization repo (main:
 # c1, c2); REMOTE is the fork (main and dev at c2, sharing the org objects); AG is the clone of the
 # agent, on dev. The git calls of the action reach both repos through url.*.insteadOf (only local
-# paths: an https request fails). No git identity is set, as on a runner. The stand-in gh answers
-# only the calls of the contract (anything else is an error "no answer for"), from the real repos;
-# the pull request lists come from STUB_OPEN and STUB_CLOSED (JSON; the closed query is filtered by
-# its base=); compare gives the commits up to a sha that the fork still has. STUB_FAIL, a list of closed open
-# fetch fetchorg fetchfork, makes that read fail. It logs "GH repo|pr|none ARGS" in
-# $GHLOG (the token by name, never its value) and the pull requests it opens, one JSON line each,
-# in $PRLOG. A git in $T/shim (used only by up_dry) logs "GIT token SUBCOMMAND ARGS" in $GITLOG,
-# fails fetch, clone and ls-remote as STUB_FAIL says (fetchorg and fetchfork by the url), and, when
-# UP_RACE is push or fetch, moves dev of the fork by one commit just before the first git call of
-# that kind (the sha goes to $RACE_OUT).
+# paths: an https request fails). No git identity is set, as on a runner. The stand-in gh is the one
+# of dry_setup. STUB_FAIL, a list of closed open fetch fetchorg fetchfork, makes that read fail
+# (the last three through the git shim). A git in $T/shim (used only by up_dry) logs "GIT token
+# SUBCOMMAND ARGS" in $GITLOG (the token by name, fork or repo, never its value), fails fetch, clone
+# and ls-remote as STUB_FAIL says (fetchorg and fetchfork by the url), and, when UP_RACE is push or
+# fetch, moves dev of the fork by one commit just before the first git call of that kind (the sha
+# goes to $RACE_OUT).
 repair_setup() {
   dry_setup "$FORK"
   AG=$T/agent
   CN=0
   mkdir -p "$T/work" "$T/shim"
-  PRLOG=$T/prs
   GITLOG=$T/gitlog
   RACE_OUT=$T/race
-  : >"$PRLOG"
   : >"$GITLOG"
   REAL_GIT=$(command -v git)
-  PATCHLOG=$T/patches
-  : >"$PATCHLOG"
-  export DRY_CWD=$T/work GITHUB_REPOSITORY=$FORK STUB_UP=$UPSTREAM STUB_ORG=$ORGW PRLOG GITLOG \
-    RACE_OUT REAL_GIT PATCHLOG
-  unset STUB_OPEN STUB_CLOSED STUB_FAIL UP_RACE STUB_PR_TITLE STUB_PR_BODY STUB_PR_LAG STUB_PATCH_FAIL
+  export DRY_CWD=$T/work GITLOG RACE_OUT REAL_GIT
+  unset STUB_OPEN STUB_CLOSED STUB_FAIL UP_RACE
   git -C "$ORGW" push -q "$REMOTE" "$C2:refs/heads/main"
   git clone -q "$ORGW" "$AG" 2>/dev/null
   git -C "$AG" switch -q -c dev "$C2"
   up_push
-  cat >"$T/bin/gh" <<'SH'
-#!/usr/bin/env bash
-g() { "$REAL_GIT" "$@"; }
-case "${GH_TOKEN:-}" in PRTOKEN) tok=pr ;; ghtoken) tok=repo ;; *) tok=none ;; esac
-echo "GH $tok $*" >>"$GHLOG"
-if [ "$1 ${2:-}" = "auth setup-git" ]; then
-  [ "$tok" != none ] || exit 1
-  exit 0
-fi
-if [ "$1" != api ]; then echo "gh: no answer for: $*" >&2; exit 99; fi
-shift
-path= jq= method=GET title= head= base= bodyf= bodyv= hasbody= hastitle= paginate= input=
-while [ $# -gt 0 ]; do
-  case $1 in
-    --jq) jq=$2; shift ;;
-    --paginate) paginate=1 ;;
-    --input) input=$2; shift ;;
-    -X) method=$2; shift ;;
-    -f|-F)
-      case $2 in
-        title=*) title=${2#title=}; hastitle=1 ;; head=*) head=${2#head=} ;; base=*) base=${2#base=} ;;
-        body=@*) bodyf=${2#body=@}; hasbody=1 ;;
-        body=*) bodyv=${2#body=}; hasbody=1 ;;
-      esac
-      shift ;;
-    -*) ;;
-    *) [ -n "$path" ] || path=$1 ;;
-  esac
-  shift
-done
-fail() {
-  [[ " ${STUB_FAIL:-} " != *" $1 "* ]] || { echo "gh: stub failure of $1 (HTTP 500)" >&2; exit 1; }
-}
-case "$tok $method $path" in
-  "repo GET repos/$STUB_FORK") json='{"parent":{"full_name":"'"$STUB_UP"'"}}' ;;
-  "pr GET repos/$STUB_UP") json='{"default_branch":"main"}' ;;
-  "pr GET repos/$STUB_UP/pulls?state=open&head="*)
-    fail open
-    json=${STUB_OPEN:-[]}
-    if [[ $path == *"&base="* ]]; then
-      b=${path#*&base=}
-      json=$(jq -c --arg b "${b%%&*}" 'map(select(.base.ref == $b))' <<<"$json")
-    fi ;;
-  "pr GET repos/$STUB_UP/pulls?state=closed"*head=*)
-    fail closed
-    json=${STUB_CLOSED:-[]}
-    if [[ $path == *"&base="* ]]; then
-      b=${path#*&base=}
-      json=$(jq -c --arg b "${b%%&*}" 'map(select(.base.ref == $b))' <<<"$json")
-    fi ;;
-  "pr GET repos/$STUB_UP/pulls?state=closed"*) json=${STUB_CLOSED:-[]} ;;
-  # The commits of an open pull request: main..dev of the fork, oldest first, in pages (30 by
-  # default, or per_page; --paginate gives every page). STUB_PR_LAG=FILE holds a count: while it
-  # is above 0, each read drops the last commit and lowers it (GitHub is slow to list a new push).
-  "pr GET repos/$STUB_UP/pulls/"[0-9]*/commits*)
-    all=$(g -C "$REMOTE" log --reverse --format='%H%x1f%P%x1f%B%x1e' \
-      "$(g -C "$STUB_ORG" rev-parse refs/heads/main)..refs/heads/dev" \
-      | jq -Rsc 'split("\u001e") | map(select(test("\\S")) | split("\u001f")
-        | {sha: (.[0] | ltrimstr("\n")), parents: (.[1] | split(" ")),
-          commit: {message: (.[2:] | join("\u001f") | sub("\n+$"; ""))}})')
-    per=$(sed -n 's/.*per_page=\([0-9]*\).*/\1/p' <<<"$path")
-    pg=$(sed -n 's/.*[?&]page=\([0-9]*\).*/\1/p' <<<"$path")
-    per=${per:-30} pg=${pg:-1}
-    if [ "$pg" = 1 ] || [ -n "$paginate" ]; then
-      lag=$(cat "${STUB_PR_LAG:-/dev/null}" 2>/dev/null || echo 0)
-      if [ "${lag:-0}" -gt 0 ]; then
-        echo $((lag - 1)) >"$STUB_PR_LAG"
-        all=$(jq -c '.[:-1]' <<<"$all")
-      fi
-    fi
-    if [ -n "$paginate" ]; then
-      pg=1
-      while :; do
-        json=$(jq -c --argjson p "$pg" --argjson n "$per" '.[($p - 1) * $n : $p * $n]' <<<"$all")
-        [ "$json" != '[]' ] || exit 0
-        if [ -n "$jq" ]; then printf '%s\n' "$json" | jq -r "$jq"; else printf '%s\n' "$json"; fi
-        pg=$((pg + 1))
-      done
-    fi
-    json=$(jq -c --argjson p "$pg" --argjson n "$per" '.[($p - 1) * $n : $p * $n]' <<<"$all") ;;
-  # The commits of dev before the push, by their sha: what the fork still has, though no branch does.
-  "pr GET repos/$STUB_UP/compare/main...bot:"*)
-    old=${path#*...bot:}
-    old=${old%%\?*}
-    g -C "$REMOTE" cat-file -e "$old^{commit}" 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-    json=$(g -C "$REMOTE" log --reverse --format='%H%x1f%P%x1f%B%x1e' \
-      "$(g -C "$STUB_ORG" rev-parse refs/heads/main)..$old" \
-      | jq -Rsc '{commits: (split("\u001e") | map(select(test("\\S")) | split("\u001f")
-        | {sha: (.[0] | ltrimstr("\n")), parents: (.[1] | split(" ")),
-          commit: {message: (.[2:] | join("\u001f") | sub("\n+$"; ""))}}))}') ;;
-  # A pull request: its title and body come from STUB_PR_TITLE and STUB_PR_BODY (unset: null).
-  "pr GET repos/$STUB_UP/pulls/"[0-9]*)
-    bargs=(--argjson b null)
-    [ -z "${STUB_PR_BODY+x}" ] || bargs=(--arg b "$STUB_PR_BODY")
-    json=$(jq -nc --arg t "${STUB_PR_TITLE-}" "${bargs[@]}" \
-      '{merged_by: {login: "maint"}, title: $t, body: $b}') ;;
-  # PATCH of a pull request: one JSON line {number, title?, body?} in $PATCHLOG, whatever the
-  # answer; STUB_PATCH_FAIL refuses it.
-  "pr PATCH repos/$STUB_UP/pulls/"[0-9]*)
-    if [ -n "$input" ]; then
-      if [ "$input" = - ]; then cat; else cat "$input"; fi \
-        | jq -c --argjson n "${path##*/}" '{number: $n} + .' >>"$PATCHLOG"
-    else
-      if [ -n "$bodyf" ]; then bodyv=$(cat "$bodyf"; echo x); bodyv=${bodyv%x}; fi
-      jq -nc --argjson n "${path##*/}" --arg t "$title" --arg b "$bodyv" --arg ht "$hastitle" \
-        --arg hb "$hasbody" '{number: $n} + (if $ht != "" then {title: $t} else {} end)
-        + (if $hb != "" then {body: $b} else {} end)' >>"$PATCHLOG"
-    fi
-    [ -z "${STUB_PATCH_FAIL:-}" ] || { echo "gh: Validation Failed (HTTP 422)" >&2; exit 1; }
-    json='{}' ;;
-  "pr POST repos/$STUB_UP/pulls")
-    n=$(($(wc -l <"$PRLOG") + 7))
-    jq -nc --arg t "$title" --arg h "$head" --arg b "$base" --rawfile body "$bodyf" \
-      '{title: $t, head: $h, base: $b, body: $body}' >>"$PRLOG" || exit 1
-    json='{"number":'"$n"',"html_url":"https://github.com/'"$STUB_UP"'/pull/'"$n"'"}' ;;
-  "pr POST repos/$STUB_UP/issues/"*/assignees) json='{"assignees":[]}' ;;
-  "pr POST repos/$STUB_UP/pulls/"*/requested_reviewers) json='{"requested_reviewers":[]}' ;;
-  *"GET repos/$STUB_FORK/git/matching-refs/heads/"*)
-    name=${path#*/matching-refs/}
-    json=$(g -C "$REMOTE" for-each-ref --format='%(refname) %(objectname)' "refs/$name" \
-      | jq -R 'split(" ") | {ref: .[0], object: {sha: .[1]}}' | jq -s .) ;;
-  *) echo "gh: no answer for: $tok $method $path" >&2; exit 99 ;;
-esac
-if [ -n "$jq" ]; then printf '%s\n' "$json" | jq -r "$jq"; else printf '%s\n' "$json"; fi
-SH
-  chmod +x "$T/bin/gh"
   cat >"$T/shim/git" <<'SH'
 #!/usr/bin/env bash
 sub=
@@ -716,13 +620,13 @@ for a in "$@"; do
   if [ "$skip" = 1 ]; then skip=0; continue; fi
   case $a in -C|-c) skip=1 ;; -*) ;; *) sub=$a; break ;; esac
 done
-case "${GH_TOKEN:-}" in PRTOKEN) tok=pr ;; ghtoken) tok=repo ;; '') tok=none ;; *) tok=other ;; esac
+case "${GH_TOKEN:-}" in PUSH) tok=fork ;; ghtoken) tok=repo ;; '') tok=none ;; *) tok=other ;; esac
 echo "GIT $tok $sub $*" >>"$GITLOG"
 case $sub in
   fetch|clone|ls-remote|pull)
     f=" ${STUB_FAIL:-} "
-    if [[ $f == *" fetch "* ]] || { [[ $f == *" fetchorg "* ]] && [[ "$*" == *"github.com/$STUB_UP.git"* ]]; } \
-      || { [[ $f == *" fetchfork "* ]] && [[ "$*" == *"github.com/$STUB_FORK.git"* ]]; }; then
+    if [[ $f == *" fetch "* ]] || { [[ $f == *" fetchorg "* ]] && [[ "$*" == *"github.com/$UPSTREAM.git"* ]]; } \
+      || { [[ $f == *" fetchfork "* ]] && [[ "$*" == *"github.com/$FORK.git"* ]]; }; then
       echo "fatal: stub cannot read" >&2
       exit 128
     fi ;;
@@ -737,6 +641,7 @@ fi
 exec "$REAL_GIT" "$@"
 SH
   chmod +x "$T/shim/git"
+  export UPSTREAM FORK
   export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_COUNT=3 \
     GIT_CONFIG_KEY_0="url.$REMOTE.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/$FORK.git" \
     GIT_CONFIG_KEY_1="url.$ORGW.insteadOf" GIT_CONFIG_VALUE_1="https://github.com/$UPSTREAM.git" \
@@ -744,8 +649,8 @@ SH
   unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 }
 
-# up_dry [KEY=VALUE...]: the upstream-pr workflow with the git shim in front.
-up_dry() { PATH="$T/shim:$PATH" upstream_dry "$@"; }
+# up_dry [KEY=VALUE...]: the sync-fork workflow for a push to main, with the git shim in front.
+up_dry() { PATH="$T/shim:$PATH" sync_dry main "$@"; }
 
 # with_id NAME CMD...: runs CMD as NAME, with a fixed date that rises by 1000 seconds at each call.
 with_id() {
@@ -769,9 +674,9 @@ ucommit() {
 # up_push: the agent pushes dev to the fork (forced, a fixture).
 up_push() { git -C "$AG" push -q "$REMOTE" +HEAD:refs/heads/dev; }
 
-# closed_add NUMBER SHA yes|no [MERGE_SHA [BASE]]: puts a closed pull request of dev first in the
+# closed_add NUMBER SHA yes|no [MERGE_SHA [BASE [REF]]]: puts a closed pull request first in the
 # list. A merged one has merged_at 2026-12-17T10:NN:00Z (NN = NUMBER, so a later number is newer),
-# the merge_commit_sha MERGE_SHA, and the base BASE (main).
+# the merge_commit_sha MERGE_SHA, the base BASE (main) and the head branch REF (dev).
 closed_add() {
   local m=null ms=null
   if [ "$3" = yes ]; then
@@ -779,16 +684,23 @@ closed_add() {
     [ -z "${4:-}" ] || ms=$(printf '"%s"' "$4")
   fi
   STUB_CLOSED=$(jq -cn --argjson cur "${STUB_CLOSED:-[]}" --argjson n "$1" --arg s "$2" \
-    --argjson m "$m" --argjson ms "$ms" --arg b "${5:-main}" '[{number: $n, merged_at: $m,
-    merge_commit_sha: $ms, head: {sha: $s}, base: {ref: $b}}] + $cur')
+    --argjson m "$m" --argjson ms "$ms" --arg b "${5:-main}" --arg r "${6:-dev}" '[{number: $n,
+    merged_at: $m, merge_commit_sha: $ms, head: {sha: $s, ref: $r}, base: {ref: $b}}] + $cur')
   export STUB_CLOSED
+}
+
+# open_add NUMBER REF [BASE]: puts an open pull request from the branch REF into BASE (main) first.
+open_add() {
+  STUB_OPEN=$(jq -cn --argjson cur "${STUB_OPEN:-[]}" --argjson n "$1" --arg r "$2" --arg b "${3:-main}" \
+    '[{number: $n, head: {ref: $r}, base: {ref: $b}}] + $cur')
+  export STUB_OPEN
 }
 
 # closed_oldest_first: reverses the closed list (a list in the wrong order).
 closed_oldest_first() { STUB_CLOSED=$(jq -c reverse <<<"$STUB_CLOSED"); export STUB_CLOSED; }
 
-# accept NUMBER [squash|ff|merge]: the agent pushes dev; the organization takes it as pull request
-# NUMBER (a squash by default); sets ACC to the head of the pull request.
+# accept NUMBER [squash|ff|merge [REF]]: the agent pushes dev; the organization takes it as pull
+# request NUMBER from the branch REF (dev), a squash by default; sets ACC to the head of the pull request.
 accept() {
   local n=$1 mode=${2:-squash}
   up_push
@@ -801,23 +713,24 @@ accept() {
     ff) git -C "$ORGW" merge -q --ff-only "refs/pull/$n/head" ;;
     merge) with_id Maint git -C "$ORGW" merge -q --no-ff -m "Merge $n" "refs/pull/$n/head" ;;
   esac
-  closed_add "$n" "$ACC" yes "$(org_main)"
+  closed_add "$n" "$ACC" yes "$(org_main)" main "${3:-dev}"
 }
 
 # fork_main_follows: the fork main is the organization main (what the sync does).
 fork_main_follows() { git -C "$ORGW" push -q "$REMOTE" main:refs/heads/main; }
 
-# stale_base: two commits of the agent accepted as pull request 1 (a squash); the fork main is old.
+# stale_base [REF]: two commits of the agent accepted as pull request 1 (a squash) from the branch
+# REF (dev); the fork main is old.
 stale_base() {
   ucommit "$AG" Ana "Add a1" a1.txt one
   ucommit "$AG" Ana "Add a2" a2.txt two
-  accept 1
+  accept 1 squash "${1:-dev}"
 }
 
-# real_case: stale_base, then one new commit "Fix B" on dev; sets OLD to dev.
+# real_case [REF]: stale_base, then one new commit "Fix B" on dev; sets OLD to dev.
 real_case() {
   repair_setup
-  stale_base
+  stale_base "${1:-dev}"
   ucommit "$AG" Ana "Fix B" b.txt b
   up_push
   OLD=$(up_dev)
@@ -826,11 +739,8 @@ real_case() {
 up_dev() { git -C "$REMOTE" rev-parse -q --verify refs/heads/dev; }
 org_main() { git -C "$ORGW" rev-parse refs/heads/main; }
 
-# up_prs: how many pull requests the run opened.
-up_prs() { wc -l <"$PRLOG" | tr -d ' '; }
-
-# up_pr N FIELD: a field of the Nth pull request the run opened.
-up_pr() { sed -n "${1}p" "$PRLOG" | jq -r ".$2"; }
+# main_synced: the main branch of the fork is the main branch of the organization.
+main_synced() { [ "$(remote_ref refs/heads/main)" = "$(org_main)" ]; }
 
 # up_pushes: how many git pushes the run made.
 up_pushes() { grep -c '^GIT [a-z]* push ' "$GITLOG" || true; }
@@ -838,20 +748,27 @@ up_pushes() { grep -c '^GIT [a-z]* push ' "$GITLOG" || true; }
 # up_error WORD: the output has an ::error:: line that holds WORD.
 up_error() { grep -F '::error::' "$T/out" | grep -Fqi -- "$1"; }
 
+# up_warned WORD: the output has the ::warning:: of a dev that was not changed, with WORD in it.
+up_warned() {
+  grep -F '::warning::dev holds accepted commits, and ' "$T/out" | grep -Fq -- "$1" \
+    && grep -F '::warning::' "$T/out" | grep -Fq 'It was not changed.'
+}
+
 # up_ok: the stand-in had an answer for every call, and the run left nothing in RUNNER_TEMP.
 up_ok() {
   ! grep -Fq 'no answer for' "$T/out" && [ "$(find "$RT" -mindepth 1 | wc -l)" = 0 ]
 }
 
-# up_untouched: dev is as it was (OLD), no git push, no pull request.
+# up_untouched: dev is as it was (OLD), no git push, the fork main follows the organization.
 up_untouched() {
-  req eq "$(up_dev)" "$OLD" && req eq "$(up_pushes)" 0 && req eq "$(up_prs)" 0 && req up_ok
+  req eq "$(up_dev)" "$OLD" && req eq "$(up_pushes)" 0 && req main_synced && req up_ok
 }
 
 # up_no_leak: the token values are in no output, call log, url, argument or file of the sandbox
 # (the context file of the harness and the stand-ins themselves excepted).
 up_no_leak() {
-  ! grep -rFq --exclude=ctx.json --exclude-dir=bin --exclude-dir=shim -e PRTOKEN -e ghtoken "$T"
+  ! grep -rFqw --exclude=ctx.json --exclude-dir=bin --exclude-dir=shim --exclude-dir=hooks \
+    -e PUSH -e ghtoken "$T"
 }
 
 # ----- prumo.yml -----
@@ -1077,10 +994,10 @@ hook_calls() { wc -l <"$HOOK_CNT" | tr -d ' '; }
 
 LEFT_OUT="AGENTS.md CLAUDE.md llms.txt docs/AGENTS.md sub/deep/CLAUDE.md sub/llms.txt
 .github/workflows/sync-fork.yml .github/workflows/upstream-pr.yml .github/workflows/mirror.yml .github/workflows/prumo.yml
-.github/dependabot.yml .prumo/prumo.toml .prumo/tests/x.py"
+.github/dependabot.yml .github/bot-flow.toml .prumo/prumo.toml .prumo/tests/x.py"
 KEPT="README.md src/app.py NOTAGENTS.md AGENTS.md.bak docs/llms.txt.old docs/readme.md
-.prumo.toml .github/workflows/release.yml .github/workflows/ci.yml .github/workflows/check.yml .github/workflows/prumo.yaml .github/workflows/prumo-x.yml ci/prumo.yml .github/dependabot.yaml agents.md claude.md LLMS.TXT pkg/.prumo/x"
-LEFT_OUT_RE='(^|/)(AGENTS\.md|CLAUDE\.md|llms\.txt)$|^\.github/workflows/(sync-fork|upstream-pr|mirror|prumo)\.yml$|^\.github/dependabot\.yml$|^\.prumo/'
+.prumo.toml .github/workflows/release.yml .github/workflows/ci.yml .github/workflows/check.yml .github/workflows/prumo.yaml .github/workflows/prumo-x.yml ci/prumo.yml .github/dependabot.yaml agents.md claude.md LLMS.TXT pkg/.prumo/x sub/.github/bot-flow.toml defaults.toml"
+LEFT_OUT_RE='(^|/)(AGENTS\.md|CLAUDE\.md|llms\.txt)$|^\.github/workflows/(sync-fork|upstream-pr|mirror|prumo)\.yml$|^\.github/dependabot\.yml$|^\.github/bot-flow\.toml$|^\.prumo/'
 
 # ----- mirror.yml: files left out of the mirror -----
 
@@ -1170,10 +1087,11 @@ prumo/action.yml
 mirror-tree/action.yml
 mirror-push/action.yml
 templates/workflows/sync-fork.yml
-templates/workflows/upstream-pr.yml
 templates/workflows/mirror.yml
 templates/workflows/prumo.yml
-templates/dependabot.yml"
+templates/dependabot.yml
+mirror-tree/public-files.sh
+defaults.toml"
 
 # ----- mirror.yml v9: tag rule, release notes, draft release -----
 
@@ -1256,7 +1174,7 @@ repo_track() { git -C "$R" add -Af; }
 repo_tag() {
   local tag=$1 f
   shift
-  [ $# -gt 0 ] || set -- sync-fork.yml upstream-pr.yml mirror.yml prumo.yml
+  [ $# -gt 0 ] || set -- sync-fork.yml mirror.yml prumo.yml
   for f in "$@"; do
     sed -i -E "s#(rolfsimoes/gh-bot-flow/[a-z-]+)@v[0-9]+\.[0-9]+\.[0-9]+#\1@v$tag#" "$R/.github/workflows/$f"
   done
@@ -1265,7 +1183,7 @@ repo_tag() {
 # repo_first_line TEXT: the first line of every caller of the repo $R becomes TEXT.
 repo_first_line() {
   local f
-  for f in sync-fork.yml upstream-pr.yml mirror.yml prumo.yml; do
+  for f in sync-fork.yml mirror.yml prumo.yml; do
     sed -i "1s/.*/$1/" "$R/.github/workflows/$f"
   done
 }
@@ -1360,7 +1278,7 @@ SH
 }
 
 # mirror_dropped: reads paths (one per line) and prints those the mirror leaves out. This is a copy
-# of the case of mirror-tree/action.yml; the next test keeps the two equal.
+# of the case of mirror-tree/public-files.sh; a test keeps the two equal.
 mirror_dropped() {
   local path
   while IFS= read -r path; do
@@ -1371,7 +1289,7 @@ mirror_dropped() {
       AGENTS.md|CLAUDE.md|llms.txt) printf '%s\n' "$path" ;;
       *)
         case "$path" in
-          .github/workflows/sync-fork.yml|.github/workflows/upstream-pr.yml|.github/workflows/mirror.yml|.github/workflows/prumo.yml|.github/dependabot.yml) printf '%s\n' "$path" ;;
+          .github/workflows/sync-fork.yml|.github/workflows/upstream-pr.yml|.github/workflows/mirror.yml|.github/workflows/prumo.yml|.github/dependabot.yml|.github/bot-flow.toml) printf '%s\n' "$path" ;;
         esac
         ;;
     esac

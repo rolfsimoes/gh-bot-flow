@@ -7,10 +7,9 @@
 
 An agent that writes code needs a place to put it. If that place is your project, one mistake is
 enough to break it. With bot-flow, the agent has its own GitHub account and works in its own fork.
-When something is ready, a pull request appears for you. You read it, and you decide.
+When the agent's work is checked, one pull request appears for you. You read it, and you decide.
 
-![The agent works in a fork, in its own account. A pull request brings the work to your project, in
-your organization, where you decide. Each version tag can be published in your account.](docs/images/overview.svg)
+![The agent works in a fork, in its own account, and pushes at any time. When the work is checked, it runs gh bot-flow ready, which opens one pull request in your project, in your organization, where you decide. Each version tag can be published in your account.](docs/images/overview.svg)
 
 You can use both halves, or only one: the agent on the left, or the public repository on the right.
 
@@ -39,9 +38,7 @@ gh bot-flow init my-org/my-app
 
 You do three steps, and the command does the rest:
 
-![You run gh bot-flow init, create a token in the browser, signed in as the agent's account, and paste
-it. The command gives the agent the Triage role, forks your project, saves the token in both
-repositories, creates the branch dev and opens the first pull request, which you accept.](docs/images/init.svg)
+![You run gh bot-flow init, create a token in the browser, signed in as the agent's account, and paste it. The command gives the agent the Triage role, forks your project, saves the token in your project, creates the branch dev and opens the first pull request, which you accept.](docs/images/init.svg)
 
 **Who creates the token?** You do. GitHub creates tokens only on its site, so the command stops, shows
 you a link and waits. Open the link signed in as the agent's account, create the token and paste it. The
@@ -63,20 +60,28 @@ request in your project. Accept it, and the agent can start. It clones its fork,
 git clone --branch dev https://github.com/my-agent/my-app.git
 ```
 
-From then on, the agent needs one rule: **work on `dev` and push**. The first pull request also writes
-this rule in `AGENTS.md`, where the agent reads it.
+From then on, the agent has two rules: **work and push on `dev`**, then **run `ready`**. The first pull request also writes these rules in `AGENTS.md`, where the agent reads them. The agent needs the extension in its own `gh`, signed in as the agent:
+
+```bash
+gh extension install rolfsimoes/gh-bot-flow
+```
+
+Then each piece of work goes like this:
 
 ```bash
 git pull --rebase
 # ... change the code ...
 git commit -am "Fix the login page"
 git push origin dev
+# when the work is checked:
+gh bot-flow ready $(git rev-parse HEAD)
 ```
 
 - `git pull --rebase` takes what you accepted since the last time.
-- The first push opens a pull request in your project, and asks you to review it.
-- More pushes update the same pull request.
-- When you accept it, the agent's fork is updated and `dev` starts clean.
+- A push can come at any time. It opens nothing in your project.
+- When the work is checked by someone who did not write it, the agent runs `gh bot-flow ready COMMIT`.
+- You get one pull request that is ready. New work joins it until you accept it.
+- When you accept it, the agent's fork is updated and `dev` keeps only the work that is not accepted yet.
 
 The agent never needs permission to write to your project. This is why the organization is required:
 in a personal repository, every collaborator can write.
@@ -105,6 +110,8 @@ git push origin v1.0.0
 Your own checks run first, and a failure stops the release. If they pass, the files go to the public
 repository as one new commit, without your private history. The release waits as a draft until you
 click *Publish*.
+
+A release is made when you ask for it. Before the agent gives you the tag command, it runs `gh bot-flow release v1.0.0`, which shows the files that will be public.
 
 For the next version, update the clone first:
 
@@ -152,7 +159,7 @@ Agent
 ## Learn more
 
 - [Set up an agent by hand](docs/setup.md): what `init` does, and the agent's daily work.
-- [Reference](docs/reference.md): the files, the tokens, the mirror, the updates, and what to do when something fails.
+- [Reference](docs/reference.md): the cycle, the settings, the files, the tokens, the mirror, the updates, and what to do when something fails.
 - [Issues](https://github.com/rolfsimoes/gh-bot-flow/issues): questions and problems.
 - [Contributing](CONTRIBUTING.md): report a problem, or propose a change.
 

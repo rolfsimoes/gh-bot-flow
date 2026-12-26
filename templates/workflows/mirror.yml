@@ -25,10 +25,10 @@ name: Mirror
 # publishes the draft.
 #
 # Left out of the mirror commit, when present: AGENTS.md, CLAUDE.md and
-# llms.txt at any depth, the fork flow files sync-fork.yml, upstream-pr.yml
-# and mirror.yml in .github/workflows, .github/workflows/prumo.yml (the prumo
-# workflow, which runs the prumo checks), .github/dependabot.yml, and the folder .prumo/
-# at the top with everything under it. They stay private.
+# llms.txt at any depth, the files sync-fork.yml, upstream-pr.yml, mirror.yml
+# and prumo.yml in .github/workflows, .github/dependabot.yml,
+# .github/bot-flow.toml, and the folder .prumo/ at the top with everything
+# under it. They stay private.
 #
 # Three jobs. `tree` builds the files of the release and uploads them, as one
 # file tree.tar that keeps the file modes, in the artifact mirror-tree. The tree
@@ -71,7 +71,7 @@ jobs:
     steps:
       - name: Build and upload the tree of the release
         id: tree
-        uses: rolfsimoes/gh-bot-flow/mirror-tree@v0.26.0
+        uses: rolfsimoes/gh-bot-flow/mirror-tree@v0.27.0
         with:
           mirror-token: ${{ secrets.MIRROR_TOKEN }}
           ref-name: ${{ github.ref_name }}
@@ -92,7 +92,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Push to the mirror
-        uses: rolfsimoes/gh-bot-flow/mirror-push@v0.26.0
+        uses: rolfsimoes/gh-bot-flow/mirror-push@v0.27.0
         with:
           mirror-token: ${{ secrets.MIRROR_TOKEN }}
           ref-name: ${{ github.ref_name }}

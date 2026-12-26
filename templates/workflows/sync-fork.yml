@@ -2,14 +2,11 @@
 name: Sync fork
 
 # Runs in the upstream repository. Only a push to the default branch starts a
-# job: it moves the fork branch of the same name to the pushed commit, and a
-# fork branch `dev` whose pull request was merged is reset to the default
-# branch, so the next change starts clean. Pushes to other branches start no
-# job.
+# job: it moves the fork branch of the same name to the pushed commit. Then the
+# fork branch `dev` keeps only the work that is not accepted yet, on top of the
+# default branch. Pushes to other branches start no job.
 #
-# The action uses only API calls; it needs no checkout of its own. A fork
-# shares the commits of its upstream, so a fork branch can point to a commit
-# made upstream.
+# The action needs no checkout of its own.
 #
 # Secret FORK_SYNC_TOKEN: a token of the fork owner that can write to the fork
 # (contents and workflows). The fork is <token owner>/<this repo name>. When the
@@ -33,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Sync the fork branch
-        uses: rolfsimoes/gh-bot-flow/sync-fork@v0.26.0
+        uses: rolfsimoes/gh-bot-flow/sync-fork@v0.27.0
         with:
           fork-token: ${{ secrets.FORK_SYNC_TOKEN }}
           repo-name: ${{ github.event.repository.name }}

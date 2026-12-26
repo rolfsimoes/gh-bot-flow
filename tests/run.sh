@@ -20,7 +20,7 @@ PRUMO_TAG=$(sed -nE 's#^ *(- )?uses: rolfsimoes/prumo/check@(v[0-9]+\.[0-9]+\.[0
 
 t_version_file_is_the_release_version() {
   setup
-  req eq "$VERSION" 0.26.0
+  req eq "$VERSION" 0.27.0
 }
 
 t_no_action_has_a_secret_or_a_credential_url_in_a_run_block_and_none_reads_secrets() {
@@ -119,20 +119,65 @@ t_the_templates_use_only_the_bot_flow_actions_at_the_version_and_the_repo_check(
   done
 }
 
-t_the_templates_folder_holds_exactly_the_four_callers() {
+t_the_templates_folder_holds_exactly_the_three_callers() {
   setup
   req eq "$(find "$TWFDIR" -mindepth 1 -printf "%f\n" 2>/dev/null | sort | tr '\n' ' ')" \
-    "mirror.yml prumo.yml sync-fork.yml upstream-pr.yml "
+    "mirror.yml prumo.yml sync-fork.yml "
 }
 
-t_sync_fork_yml_uses_only_the_api() {
+# The settings of the flow are in one file, and no code holds a number of them.
+t_defaults_toml_holds_the_limits_of_the_flow() {
   setup
+  cat >"$T/want" <<'EOF'
+# The limits of the flow. A project changes them in its own .github/bot-flow.toml, on its main branch.
+minutes_for_checks = 20
+needs_checks = true
+seconds_for_late_checks = 60
+EOF
+  req test -f "$ROOT/defaults.toml" || return 1
+  req cmp -s "$ROOT/defaults.toml" "$T/want"
+}
+
+# limit_lines FILE: the lines of the file, comments left out, that hold the number of a limit (24, 3, 20, or
+# these in seconds or minutes) next to a word of time. The numbers are read from the settings, never written
+# in the code.
+limit_lines() {
+  sed -E 's/(^|[[:space:]])#.*$//' "$1" |
+    grep -En '(^|[^0-9A-Za-z_.:/-])(24|3|20|72|4320|1200|86400|259200)([^0-9A-Za-z_.:/-]|$)' |
+    grep -Ei 'hour|day|minute|3600' || true
+}
+
+# shellcheck disable=SC2016
+t_the_guard_of_the_limits_sees_a_number_of_a_limit_and_leaves_a_version_alone() {
+  setup
+  printf '%s\n' 'hours=24' 'echo "after 24 hours"' 'DAYS=3' 'wait=$((20 * 60)) # minutes' 'minutes: 20' >"$T/bad"
+  req eq "$(limit_lines "$T/bad" | wc -l | tr -d ' ')" 4 || return 1
+  printf '%s\n' '# 24 hours, 3 days and 20 minutes' 'tag v0.24.0 of the days' 'retention-days: 1' \
+    'for try in 1 2 3 20; do sleep 3; done' 'x=$((a + 3))' 'per_page=100' >"$T/good"
+  req eq "$(limit_lines "$T/good" | wc -l | tr -d ' ')" 0
+}
+
+t_no_code_holds_a_number_of_the_limits_of_the_flow() {
+  setup
+  local f hit
+  for f in "$ROOT/gh-bot-flow" "$ROOT"/commands/* "$ROOT"/*/action.yml "$ROOT/mirror-tree/public-files.sh"; do
+    [ -f "$f" ] || continue
+    hit=$(limit_lines "$f")
+    [ -z "$hit" ] || { echo "# $f: $hit" >&2; return 1; }
+  done
+}
+
+# The replay needs git, so the action is not only API calls. The token stays the GH_TOKEN of a call.
+t_sync_fork_yml_uses_the_fork_token_only_as_the_gh_token_of_a_call() {
+  setup
+  local other
   req test -f "$ACT_SF" || return 1
-  ! grep -Eq 'uses:|git (push|ls-remote|fetch|clone)|GIT_ASKPASS|FORK_SYNC_KEY' "$ACT_SF" || return 1
-  # The fork token is only the GH_TOKEN of the fork calls.
+  ! grep -Eq 'GIT_ASKPASS|FORK_SYNC_KEY' "$ACT_SF" || return 1
   # shellcheck disable=SC2016
-  req eq "$(run_blocks "$ACT_SF" | grep -c 'FORK_TOKEN')" 2 \
-    && run_blocks "$ACT_SF" | grep -Fq 'fork_api() { GH_TOKEN=$FORK_TOKEN gh api "$@"; }'
+  other=$(run_blocks "$ACT_SF" | grep -F 'FORK_TOKEN' | grep -Fv 'GH_TOKEN=$FORK_TOKEN' | grep -Fv -- '-z "$FORK_TOKEN"' || true)
+  [ -z "$other" ] || { echo "# the fork token is used in another way: $other" >&2; return 1; }
+  # shellcheck disable=SC2016
+  req test -n "$(run_blocks "$ACT_SF" | grep -F 'GH_TOKEN=$FORK_TOKEN')"
 }
 
 # ---------- check.yml and the dependabot files, static ----------
@@ -218,8 +263,9 @@ t_check_yml_has_no_expression_in_a_run_block_and_no_secret() {
 }
 
 # Dependabot reads exclude-paths as globs relative to the directory, so there is no leading slash.
-# The callers hold bot-flow tags, which Dependabot moves, so nothing is excluded.
-t_templates_dependabot_yml_updates_github_actions_weekly_at_the_root_and_excludes_nothing() {
+# The callers hold bot-flow tags, which Dependabot moves, so nothing is excluded. A new release of another
+# package waits 3 days, and one of rolfsimoes does not.
+t_templates_dependabot_yml_updates_github_actions_weekly_at_the_root_with_a_cooldown_and_excludes_no_path() {
   setup
   req test -f "$TDEP" || return 1
   need_pyyaml || return 1
@@ -234,6 +280,7 @@ assert u.get("directory") == "/" or u.get("directories") == ["/"], u
 assert u["schedule"]["interval"] == "weekly", u
 assert "exclude-paths" not in u, u
 assert u["open-pull-requests-limit"] == 1, u
+assert u["cooldown"] == {"default-days": 3, "exclude": ["rolfsimoes/*"]}, u.get("cooldown")
 assert len(u["groups"]) == 1 and list(u["groups"].values())[0]["patterns"] == ["*"], u["groups"]' "$TDEP"
 }
 
@@ -270,7 +317,7 @@ t_sync_fork_template_job_if_skips_a_branch_delete() {
   req eq "$(job_if_lines "$TWFDIR/sync-fork.yml" | grep -Fc '!github.event.deleted')" 1
 }
 
-t_sync_fork_yml_the_only_forced_update_is_the_guarded_one_of_dev() {
+t_sync_fork_yml_the_forced_updates_are_guarded_ones_of_dev_and_of_a_hotfix_branch() {
   setup
   local calls
   req test -f "$ACT_SF" || return 1
@@ -278,26 +325,33 @@ t_sync_fork_yml_the_only_forced_update_is_the_guarded_one_of_dev() {
   # shellcheck disable=SC2016
   req eq "$calls" 'move_branch "$BRANCH"
 move_branch dev' || return 1
-  # The forced one names the commit that dev must still be at.
+  # Two forced updates: the reset of dev and the delete of a merged hotfix branch. Each names the commit
+  # that the branch must still be at.
   # shellcheck disable=SC2016
-  req eq "$(run_blocks "$ACT_SF" | grep -Eic 'force[^a-z]*true')" 1 \
-    && run_blocks "$ACT_SF" | grep -F 'force:true' | grep -Fq 'beforeOid:$before'
+  req eq "$(run_blocks "$ACT_SF" | grep -Eic 'force[^a-z]*true')" 2 || return 1
+  # shellcheck disable=SC2016
+  req eq "$(run_blocks "$ACT_SF" | grep -F 'force:true' | grep -Fc 'beforeOid:$before')" 2 || return 1
+  # shellcheck disable=SC2016
+  req eq "$(run_blocks "$ACT_SF" | grep -Fc -- '-f name=refs/heads/dev')" 1 \
+    && req eq "$(run_blocks "$ACT_SF" | grep -Fc -- '-f "name=refs/heads/$1"')" 1 \
+    && run_blocks "$ACT_SF" | grep -Fq '[[ $name =~ ^bot-flow-hotfix/[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || continue'
 }
 
-# One push has no lease: the plain one in the commands printed for a merge commit. It forces nothing.
-t_upstream_pr_pushes_only_dev_with_a_lease_never_forced() {
+# The replay of the new work is in sync-fork now. One push has no lease: the plain one in the commands
+# printed for a merge commit. It forces nothing.
+t_sync_fork_pushes_only_dev_with_a_lease_never_forced() {
   setup
   local pushes p r plain='&& git push origin dev:refs/heads/dev"'
-  req test -f "$ACT_UF" || return 1
+  req test -f "$ACT_SF" || return 1
   # a command split by a backslash is joined first
-  pushes=$(run_blocks "$ACT_UF" | sed -e ':a' -e '/\\$/N; s/\\\n//; ta' | grep -E 'git .*push ')
+  pushes=$(run_blocks "$ACT_SF" | sed -e ':a' -e '/\\$/N; s/\\\n//; ta' | grep -E 'git .*push ')
   req eq "$(grep -Fc -- "$plain" <<<"$pushes")" 1 || return 1
   pushes=$(grep -Fv -- "$plain" <<<"$pushes")
   req test -n "$pushes" || return 1
   while IFS= read -r p; do
     req grep -Fq -- '--force-with-lease=refs/heads/dev:' <<<"$p" || return 1
     if grep -Eq -- '--force([[:space:]]|$)|--mirror|[[:space:]]-f([[:space:]]|$)|[[:space:]:"]\+[^[:space:]]' <<<"$p"; then
-      echo "# forced push in $ACT_UF: $p" >&2
+      echo "# forced push in $ACT_SF: $p" >&2
       return 1
     fi
     while IFS= read -r r; do
@@ -305,6 +359,25 @@ t_upstream_pr_pushes_only_dev_with_a_lease_never_forced() {
     done < <(grep -o "refs/heads/[[:alnum:]_\${}-]*" <<<"${p#*--force-with-lease=refs/heads/dev:}")
     req grep -Fq ':refs/heads/dev' <<<"$p" || return 1
   done <<<"$pushes"
+}
+
+# upstream-pr opens nothing, changes nothing and calls nothing: it says which command to use. The inputs
+# stay, all optional, so an old caller works.
+t_upstream_pr_action_only_says_to_run_ready() {
+  setup
+  local steps
+  req test -f "$ACT_UF" || return 1
+  run_blocks "$ACT_UF" >"$T/blocks"
+  req grep -Fq 'A push to dev opens no pull request any more. When the work is checked, the agent runs: gh bot-flow ready COMMIT' \
+    "$T/blocks" || return 1
+  steps=$(grep -Fv 'gh bot-flow ready COMMIT' "$T/blocks" || true)
+  if grep -Eq 'gh (api|pr|auth|secret|repo|release|workflow)|git |curl|GH_TOKEN|[$][{]?(PR|REPO)_TOKEN' <<<"$steps"; then
+    echo "# upstream-pr calls something: $steps" >&2
+    return 1
+  fi
+  req yaml_py "$ACT_UF" 'assert sorted(d["inputs"]) == ["head-owner", "pr-token", "repo-token"], sorted(d["inputs"])
+assert not any(v.get("required") for v in d["inputs"].values()), d["inputs"]
+assert all("uses" not in s for s in d["runs"]["steps"]), d["runs"]["steps"]'
 }
 
 t_mirror_yml_checks_that_a_tag_commit_is_on_the_default_branch() {
@@ -458,20 +531,20 @@ t_the_reference_names_every_file_the_mirror_leaves_out() {
   setup
   local w
   for w in AGENTS.md CLAUDE.md llms.txt sync-fork.yml upstream-pr.yml mirror.yml prumo.yml \
-    .github/dependabot.yml .prumo/; do
+    .github/dependabot.yml .github/bot-flow.toml .prumo/; do
     sed -n '/never published/,/^A tag must/p' "$ROOT/docs/reference.md" | grep -Fq -- "\`$w\`" \
       || { echo "# not named: $w" >&2; return 1; }
   done
 }
 
-# The case of the left-out paths is the list of today, and it names no action folder.
-t_mirror_tree_action_keeps_the_left_out_case_and_leaves_no_action_folder_out() {
+# The list of the left-out paths is in one place, the script, and the action calls it.
+t_mirror_tree_action_calls_the_script_that_holds_the_left_out_list() {
   setup
   req test -f "$ACT_MT" || return 1
-  req grep -Fq '.prumo/*) printf' "$ACT_MT" \
-    && req grep -Fq 'AGENTS.md|CLAUDE.md|llms.txt) ;;' "$ACT_MT" \
-    && req grep -Fq '.github/workflows/sync-fork.yml|.github/workflows/upstream-pr.yml|.github/workflows/mirror.yml|.github/workflows/prumo.yml|.github/dependabot.yml) ;;' "$ACT_MT" \
-    && ! grep -Eq '(sync-fork|upstream-pr|prumo|mirror-tree|mirror-push)/action' "$ACT_MT"
+  # shellcheck disable=SC2016
+  req grep -Fq '$GITHUB_ACTION_PATH/public-files.sh' <(run_blocks "$ACT_MT") || return 1
+  ! grep -Fq 'AGENTS.md|CLAUDE.md|llms.txt' "$ACT_MT" || { echo "# the action holds the list" >&2; return 1; }
+  ! grep -Eq '(sync-fork|upstream-pr|prumo|mirror-tree|mirror-push)/action' "$ACT_MT"
 }
 
 t_mirror_yml_tree_step_makes_the_files_a_git_work_tree_before_tar_with_no_commit() {
@@ -611,6 +684,66 @@ t_check_repo_text_around_the_section_is_free() {
   req eq "$RC" 0 && req test ! -s "$T/out"
 }
 
+# The three sections that a project may hold: the template, and the files of tests/earlier.
+EARLIER=$ROOT/tests/earlier
+t_check_repo_the_section_of_0_24_0_passes_with_no_output() {
+  setup
+  repo_sample || return 1
+  req test -f "$EARLIER/agents-section-0.24.0.md" || return 1
+  { printf '# Agent rules\n\n'; cat "$EARLIER/agents-section-0.24.0.md"; } >"$R/AGENTS.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_the_section_of_the_pace_passes_with_no_output() {
+  setup
+  repo_sample || return 1
+  req test -f "$EARLIER/agents-section-pace.md" || return 1
+  { printf 'intro\n\n'; cat "$EARLIER/agents-section-pace.md"; printf '\nmore text\n'; } >"$R/AGENTS.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_a_fourth_section_fails_naming_the_section() {
+  setup
+  repo_sample || return 1
+  { printf '# Agent rules\n\n'; sed 's/Work on/Work in/' "$EARLIER/agents-section-pace.md"; } >"$R/AGENTS.md"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" 'differs from bot-flow: AGENTS.md section'
+}
+
+t_the_earlier_sections_have_the_markers_and_the_template_is_a_new_one() {
+  setup
+  local f
+  for f in "$EARLIER"/agents-section-*.md; do
+    req eq "$(sed -n 1p "$f")" '<!-- bot-flow -->' && req eq "$(tail -n 1 "$f")" '<!-- /bot-flow -->' || return 1
+    ! cmp -s "$f" "$ROOT/templates/agents-section.md" || { echo "# the template is $f" >&2; return 1; }
+  done
+  req eq "$(find "$EARLIER" -name 'agents-section-*.md' | wc -l | tr -d ' ')" 2
+}
+
+# The text of the section, word for word.
+t_agents_section_template_is_the_text_of_the_flow() {
+  setup
+  cat >"$T/want" <<'EOF'
+<!-- bot-flow -->
+## How a change gets in
+
+- Work and push on `dev` of the fork, at any time. It opens no pull request: never open one by hand.
+- Never push to the project in the organization, nor to the main branch of the fork.
+- When the work is finished, and another agent or person, who did not write it, has read the last commit and found nothing that must be fixed, run `gh bot-flow ready COMMIT`. The pull request that waits for the owner takes the new work.
+- For an urgent fix of published work that loses data, exposes a secret or gives a wrong result, start a branch `hotfix/NAME` of the fork from the main branch of the project, with only the fix, and run `gh bot-flow ready hotfix/NAME`.
+- A release is made when the owner asks for it. Before you give the tag command, run `gh bot-flow release vX.Y.Z`.
+- The owner of the project reviews and squashes. Then take the updated `dev` before new work.
+- More: https://github.com/rolfsimoes/gh-bot-flow/blob/main/docs/setup.md
+<!-- /bot-flow -->
+EOF
+  req cmp -s "$ROOT/templates/agents-section.md" "$T/want"
+}
+
 t_agents_section_template_has_the_markers_a_heading_and_items_and_no_version() {
   setup
   local f=$ROOT/templates/agents-section.md
@@ -732,10 +865,89 @@ t_check_repo_a_caller_with_a_changed_step_differs_even_at_a_newer_tag() {
   setup
   repo_sample || return 1
   repo_tag 0.19.3
-  echo 'x-local: change' >>"$R/.github/workflows/upstream-pr.yml"
+  echo 'x-local: change' >>"$R/.github/workflows/sync-fork.yml"
   check_repo "$R"
   req eq "$RC" 1 && req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 \
-    && req grep -Fq 'differs from bot-flow: .github/workflows/upstream-pr.yml' "$T/out"
+    && req grep -Fq 'differs from bot-flow: .github/workflows/sync-fork.yml' "$T/out"
+}
+
+# upstream-pr.yml is no longer a caller of the templates: it may be there or not, and is not compared.
+# pr_caller: the old caller, at the tag of an earlier release.
+pr_caller() {
+  printf '%s\n' '# bot-flow' 'name: Upstream pull request' 'jobs:' '  pr:' '    steps:' \
+    '      - uses: rolfsimoes/gh-bot-flow/upstream-pr@v0.1.0' >"$R/.github/workflows/upstream-pr.yml"
+  repo_track
+}
+
+t_check_repo_without_upstream_pr_yml_passes_with_no_output() {
+  setup
+  repo_sample || return 1
+  req test ! -e "$R/.github/workflows/upstream-pr.yml" || return 1
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_with_the_old_upstream_pr_yml_passes_with_no_output() {
+  setup
+  repo_sample || return 1
+  pr_caller
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_a_changed_upstream_pr_yml_passes_with_no_output() {
+  setup
+  repo_sample || return 1
+  pr_caller
+  echo 'x-local: change' >>"$R/.github/workflows/upstream-pr.yml"
+  sed -i '1s/.*/# a first line of its own/' "$R/.github/workflows/upstream-pr.yml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+# Its tag is not read: a project that moves its callers to a new tag may keep it for a while.
+t_check_repo_the_tag_of_upstream_pr_yml_does_not_count_as_a_mixed_tag() {
+  setup
+  repo_sample || return 1
+  repo_tag 0.30.0
+  pr_caller
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+# .github/bot-flow.toml holds the settings of the project: it is free.
+t_check_repo_a_bot_flow_toml_is_free() {
+  setup
+  repo_sample || return 1
+  printf 'hours_between_pull_requests = 12\nwhatever = "x"\n' >"$R/.github/bot-flow.toml"
+  repo_track
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+# The dependabot.yml of the version before the cooldown is accepted too.
+t_check_repo_the_earlier_dependabot_yml_passes_with_no_output() {
+  setup
+  repo_sample || return 1
+  req test -f "$EARLIER/dependabot.yml" || return 1
+  cp "$EARLIER/dependabot.yml" "$R/.github/dependabot.yml"
+  check_repo "$R"
+  req eq "$RC" 0 && req test ! -s "$T/out"
+}
+
+t_check_repo_a_changed_earlier_dependabot_yml_fails_naming_it() {
+  setup
+  repo_sample || return 1
+  { cat "$EARLIER/dependabot.yml"; echo '# local change'; } >"$R/.github/dependabot.yml"
+  check_repo "$R"
+  req eq "$RC" 1 && req eq "$(cat "$T/out")" 'differs from bot-flow: .github/dependabot.yml'
+}
+
+t_the_template_of_dependabot_yml_is_a_new_one() {
+  setup
+  req test -f "$EARLIER/dependabot.yml" || return 1
+  ! cmp -s "$EARLIER/dependabot.yml" "$TDEP" || { echo "# the template is the earlier file" >&2; return 1; }
 }
 
 t_check_repo_a_dependabot_yml_with_the_old_exclusions_differs_from_the_template() {
@@ -781,7 +993,7 @@ t_check_repo_prints_one_line_per_problem() {
   setup
   repo_sample || return 1
   rm "$R/.github/workflows/check.yml"
-  echo 'x-local: change' >>"$R/.github/workflows/upstream-pr.yml"
+  echo 'x-local: change' >>"$R/.github/workflows/sync-fork.yml"
   mkdir -p "$R/a"
   echo x >"$R/a/llms.txt"
   repo_track
@@ -1405,7 +1617,7 @@ t_check_repo_a_caller_with_other_comments_is_not_a_difference() {
   setup
   repo_sample || return 1
   local f
-  for f in sync-fork.yml upstream-pr.yml mirror.yml prumo.yml; do
+  for f in sync-fork.yml mirror.yml prumo.yml; do
     sed -i -e '3,12{/^#/d;}' -e '$a # a comment of the project\n\n  # another one' "$R/.github/workflows/$f"
   done
   repo_track
@@ -1550,22 +1762,241 @@ t_ensure_pyyaml_fails_with_a_message_when_the_install_does_not_help() {
   req test "$rc" -ne 0 && req grep -Fq PyYAML "$T/out"
 }
 
-t_mirror_case_helper_agrees_with_the_loop_of_the_mirror_tree_action() {
+# ---------- mirror-tree/public-files.sh: SHA DROPPED FILES ----------
+
+PFS=$ROOT/mirror-tree/public-files.sh
+
+# pf_old SHA DROPPED FILES: the code of the action mirror-tree before 0.27.0, with .github/bot-flow.toml
+# added to the left-out files, run in the current repository. It prints the git tree.
+pf_old() {
+  local sha=$1 dropped=$2 files=$3 idx list path
+  idx=$(mktemp -u)
+  list=$(mktemp)
+  GIT_INDEX_FILE=$idx git read-tree "$sha"
+  git ls-tree -r -z --name-only "$sha" >"$list"
+  while IFS= read -r -d '' path; do
+    case "$path" in
+      .prumo/*) printf '%s\0' "$path"; continue ;;
+    esac
+    case "${path##*/}" in
+      AGENTS.md|CLAUDE.md|llms.txt) ;;
+      *)
+        case "$path" in
+          .github/workflows/sync-fork.yml|.github/workflows/upstream-pr.yml|.github/workflows/mirror.yml|.github/workflows/prumo.yml|.github/dependabot.yml|.github/bot-flow.toml) ;;
+          *) continue ;;
+        esac
+        ;;
+    esac
+    printf '%s\0' "$path"
+  done <"$list" >"$dropped"
+  GIT_INDEX_FILE=$idx git update-index -z --force-remove --stdin <"$dropped"
+  GIT_INDEX_FILE=$idx git write-tree
+  mkdir "$files"
+  GIT_INDEX_FILE=$idx git checkout-index -a -f --prefix="$files/"
+  git -C "$files" init -q
+  git -C "$files" add -A -f
+  rm -f "$idx" "$list"
+}
+
+# pf_put PATH: a file of the sample repository, with its own text.
+pf_put() {
+  case $1 in */*) mkdir -p "$PF/${1%/*}" ;; esac
+  printf 'content of %s\n' "$1" >"$PF/$1"
+}
+
+# The paths of the sample: what the mirror leaves out, and what it keeps. They have spaces, quotes, a
+# star, a line end and a leading dash, and one is ignored by git.
+PF_LEFT_OUT=(AGENTS.md llms.txt sub/AGENTS.md sub/deep/CLAUDE.md docs/llms.txt "my dir/AGENTS.md" $'dir\nnl/AGENTS.md'
+  'a*/llms.txt' .github/workflows/sync-fork.yml .github/workflows/upstream-pr.yml .github/workflows/mirror.yml
+  .github/workflows/prumo.yml .github/dependabot.yml .github/bot-flow.toml .prumo/check .prumo/tests/test_x.sh
+  $'.prumo/new\nline' CLAUDE.md sub/CLAUDE.md)
+PF_KEPT=(README.md src/app.py bin/run.sh empty.txt .prumo.toml sub/.prumo/keep.txt defaults.toml
+  .github/workflows/check.yml .github/workflows/release.yml sub/.github/workflows/mirror.yml .github/dependabot.yaml
+  sub/.github/bot-flow.toml NOTAGENTS.md agents.md docs/AGENTS.md.bak LLMS.TXT docs/readme.md
+  "dir with space/file name.txt" $'it\'s "quoted" \\back.txt' 'star*.txt' 'a*/b.txt' $'line\nend.txt' $'dir\nnl/keep.txt'
+  $'tail\n' -dash.txt "ação.txt" ignored.log build/out.bin .gitignore link-to-readme dangling)
+
+# pf_sample: the repository $PF with those paths, a commit one with all of them (sets PF_SHA), a commit two
+# after it, and changes that are not committed.
+pf_sample() {
+  local p
+  PF=$T/pf
+  mkdir -p "$PF"
+  git -C "$PF" init -q -b main
+  export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+  printf 'ignored.log\nbuild/\n' >"$PF/.gitignore"
+  for p in "${PF_LEFT_OUT[@]}" "${PF_KEPT[@]}"; do
+    case $p in .gitignore | CLAUDE.md | sub/CLAUDE.md | link-to-readme | dangling) continue ;; esac
+    pf_put "$p"
+  done
+  : >"$PF/empty.txt"
+  chmod +x "$PF/bin/run.sh" "$PF/.prumo/check"
+  ln -s AGENTS.md "$PF/CLAUDE.md"
+  ln -s ../AGENTS.md "$PF/sub/CLAUDE.md"
+  ln -s README.md "$PF/link-to-readme"
+  ln -s nowhere "$PF/dangling"
+  git -C "$PF" add -A -f || return 1
+  git -C "$PF" commit -qm one || return 1
+  PF_SHA=$(git -C "$PF" rev-parse HEAD)
+  printf 'later\n' >>"$PF/README.md"
+  git -C "$PF" commit -qam two || return 1
+  printf 'dirty\n' >>"$PF/src/app.py"
+  : >"$PF/untracked.txt"
+  rm "$PF/defaults.toml"
+}
+
+# pf_run: runs the script in $PF; sets RC, $T/out (the output) and $T/err.
+pf_run() {
+  RC=0
+  (cd "$PF" && bash "$PFS" "$PF_SHA" "$T/dropped" "$T/files") >"$T/out" 2>"$T/err" || RC=$?
+}
+
+# pf_want: writes in $T/want-dropped and $T/want-kept the paths that the mirror leaves out and keeps, from
+# the lists above and the files of the commit one.
+pf_want() {
+  printf '%s\0' "${PF_LEFT_OUT[@]}" | LC_ALL=C sort -z >"$T/want-dropped"
+  git -C "$PF" ls-tree -r -z --name-only "$PF_SHA" | LC_ALL=C sort -z >"$T/all"
+  LC_ALL=C comm -z -23 "$T/all" "$T/want-dropped" >"$T/want-kept"
+}
+
+t_public_files_leaves_out_the_same_paths_as_the_action_did_and_the_bot_flow_toml() {
   setup
-  req test -f "$ACT_MT" || return 1
-  local loop
-  # shellcheck disable=SC2016
-  loop=$(run_blocks "$ACT_MT" | awk '/^[[:space:]]*while IFS= read -r -d .. path; do/ { on = 1 } on { print } /^[[:space:]]*done <"\$list"/ { exit }' | sed 's|^\([[:space:]]*done <"\$list"\).*|\1|')
-  req test -n "$loop" || return 1
+  req test -f "$PFS" || return 1
+  pf_sample || return 1
+  pf_run
+  req eq "$RC" 0 || { sed 's/^/# err: /' "$T/err" >&2; return 1; }
+  (cd "$PF" && pf_old "$PF_SHA" "$T/old-dropped" "$T/old-files" >"$T/old-tree") || return 1
+  req cmp -s "$T/dropped" "$T/old-dropped" || return 1
+  pf_want
+  req cmp -s "$T/dropped" "$T/want-dropped"
+}
+
+t_public_files_prints_the_tree_of_the_public_files() {
+  setup
+  req test -f "$PFS" || return 1
+  pf_sample || return 1
+  pf_run
+  req eq "$RC" 0 || return 1
+  (cd "$PF" && pf_old "$PF_SHA" "$T/old-dropped" "$T/old-files" >"$T/old-tree") || return 1
+  req eq "$(wc -l <"$T/out" | tr -d ' ')" 1 && grep -Eq '^[0-9a-f]{40}$' "$T/out" || return 1
+  req cmp -s "$T/out" "$T/old-tree" || return 1
+  req eq "$(git -C "$T/files" write-tree)" "$(cat "$T/out")" || return 1
+  pf_want
+  git -C "$PF" ls-tree -r -z --name-only "$(cat "$T/out")" | LC_ALL=C sort -z >"$T/got-kept"
+  req cmp -s "$T/got-kept" "$T/want-kept"
+}
+
+t_public_files_writes_the_files_with_their_modes_links_and_ignored_ones_as_a_work_tree() {
+  setup
+  req test -f "$PFS" || return 1
+  pf_sample || return 1
+  pf_run
+  req eq "$RC" 0 || return 1
+  (cd "$PF" && pf_old "$PF_SHA" "$T/old-dropped" "$T/old-files" >"$T/old-tree") || return 1
+  req diff -r --no-dereference -x .git "$T/files" "$T/old-files" >/dev/null || return 1
+  pf_want
+  git -C "$T/files" ls-files -z | LC_ALL=C sort -z >"$T/got-index"
+  req cmp -s "$T/got-index" "$T/want-kept" || return 1
+  req cmp -s <(git -C "$T/files" ls-files -s -z) <(git -C "$T/old-files" ls-files -s -z) || return 1
+  req eq "$(git -C "$T/files" ls-files -s -- bin/run.sh | cut -c1-6)" 100755 || return 1
+  req eq "$(git -C "$T/files" ls-files -s -- link-to-readme | cut -c1-6)" 120000 || return 1
+  req test -x "$T/files/bin/run.sh" && req test -L "$T/files/link-to-readme" && req test -L "$T/files/dangling" || return 1
+  req test -f "$T/files/ignored.log" && req test -f "$T/files/build/out.bin" || return 1
+  # the commit one is read, not the later commit or the work tree
+  req grep -Fqx 'content of README.md' "$T/files/README.md" && req test -f "$T/files/defaults.toml" \
+    && req test ! -e "$T/files/untracked.txt" || return 1
+  # no commit, and nothing outside the index
+  ! git -C "$T/files" rev-parse -q --verify HEAD >/dev/null || { echo "# the folder has a commit" >&2; return 1; }
+  req test -z "$(git -C "$T/files" ls-files -z --others | tr -d '\0')"
+}
+
+t_public_files_leaves_the_repository_as_it_was() {
+  setup
+  req test -f "$PFS" || return 1
+  pf_sample || return 1
+  git -C "$PF" status --porcelain -z >"$T/status.before"
+  cp "$PF/.git/index" "$T/index.before"
+  pf_run
+  req eq "$RC" 0 || return 1
+  req cmp -s "$PF/.git/index" "$T/index.before" || return 1
+  git -C "$PF" status --porcelain -z >"$T/status.after"
+  req cmp -s "$T/status.before" "$T/status.after" && req test ! -e "$PF/.git/index.lock"
+}
+
+t_public_files_refuses_a_folder_that_exists() {
+  setup
+  req test -f "$PFS" || return 1
+  pf_sample || return 1
+  mkdir "$T/files"
+  pf_run
+  req test "$RC" -ne 0 && req test -z "$(ls -A "$T/files")" || return 1
+  echo keep >"$T/files/sentinel"
+  pf_run
+  req test "$RC" -ne 0 && req eq "$(cat "$T/files/sentinel")" keep && req test ! -e "$T/files/.git" \
+    && req eq "$(ls -A "$T/files")" sentinel
+}
+
+t_public_files_refuses_a_link_in_the_place_of_the_folder() {
+  setup
+  req test -f "$PFS" || return 1
+  pf_sample || return 1
+  ln -s "$T/nowhere" "$T/files"
+  pf_run
+  req test "$RC" -ne 0 && req test -L "$T/files" && req test ! -e "$T/nowhere" \
+    && req grep -Fq "exists already" "$T/err" && req test ! -e "$T/dropped"
+}
+
+t_public_files_with_nothing_to_leave_out_gives_the_tree_of_the_commit() {
+  setup
+  req test -f "$PFS" || return 1
+  PF=$T/small
+  mkdir -p "$PF/src"
+  git -C "$PF" init -q -b main
+  export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+  echo a >"$PF/README.md"
+  echo b >"$PF/src/app.py"
+  git -C "$PF" add -A && git -C "$PF" commit -qm one || return 1
+  PF_SHA=$(git -C "$PF" rev-parse HEAD)
+  pf_run
+  req eq "$RC" 0 && req test -f "$T/dropped" && req test ! -s "$T/dropped" \
+    && req eq "$(cat "$T/out")" "$(git -C "$PF" rev-parse "$PF_SHA^{tree}")" \
+    && req eq "$(git -C "$T/files" ls-files | tr '\n' ' ')" "README.md src/app.py "
+}
+
+# The helper of these tests (mirror_dropped in lib.sh) leaves out what the script leaves out, for the files of
+# this repository and for the paths of the old test.
+t_mirror_case_helper_agrees_with_the_script_of_the_mirror_tree_action() {
+  setup
+  req test -f "$PFS" || return 1
+  local p
+  PF=$T/hp
+  mkdir -p "$PF"
+  git -C "$PF" init -q -b main
+  export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
   { tree_paths; printf '%s\n' AGENTS.md sub/AGENTS.md sub/dir/CLAUDE.md llms.txt .prumo/check \
       .prumo.toml .prumo/tests/test_flow.sh .github/dependabot.yml .github/workflows/mirror.yml \
-      .github/workflows/check.yml sub/.github/workflows/mirror.yml prumo/action.yml; } >"$T/paths"
-  tr '\n' '\0' <"$T/paths" >"$T/list"
-  # the loop of the action, with its list and its output here
-  bash -c 'set -u; list=$1; '"$loop"' >"$2"' _ "$T/list" "$T/action.out" || return 1
-  tr '\0' '\n' <"$T/action.out" >"$T/action.txt"
+      .github/workflows/check.yml sub/.github/workflows/mirror.yml prumo/action.yml \
+      .github/bot-flow.toml sub/.github/bot-flow.toml defaults.toml; } | LC_ALL=C sort -u >"$T/paths"
+  while IFS= read -r p; do
+    mkdir -p "$PF/$(dirname "$p")"
+    : >"$PF/$p"
+  done <"$T/paths"
+  git -C "$PF" add -A -f && git -C "$PF" commit -qm one || return 1
+  PF_SHA=$(git -C "$PF" rev-parse HEAD)
+  pf_run
+  req eq "$RC" 0 || return 1
+  tr '\0' '\n' <"$T/dropped" >"$T/script.txt"
   mirror_dropped <"$T/paths" >"$T/helper.txt"
-  req test -s "$T/helper.txt" && req cmp -s "$T/action.txt" "$T/helper.txt"
+  req test -s "$T/helper.txt" && req cmp -s "$T/script.txt" "$T/helper.txt"
+}
+
+# shellcheck disable=SC2016
+t_run_sh_runs_the_suite_of_the_pace_after_the_suite_of_the_extension() {
+  setup
+  local e p
+  e=$(grep -n '^bash "\$ROOT/tests/extension.sh"' "$ROOT/tests/run.sh" | head -n 1 | cut -d: -f1)
+  p=$(grep -n '^bash "\$ROOT/tests/pace.sh"' "$ROOT/tests/run.sh" | head -n 1 | cut -d: -f1)
+  req test -n "$e" && req test -n "$p" && req test "$e" -lt "$p"
 }
 
 # The files of the release run the public suite with no failure: build the tree as mirror-tree does.
@@ -1594,4 +2025,5 @@ t_the_public_suite_passes_on_a_mirror_tree() {
 rc=0
 main "${BASH_SOURCE[0]}" || rc=1
 bash "$ROOT/tests/extension.sh" || rc=1
+bash "$ROOT/tests/pace.sh" || rc=1
 exit "$rc"

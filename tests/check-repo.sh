@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# check-repo.sh DIR: checks that the git repo at DIR has the four bot-flow callers of
-# this repo's templates/workflows in .github/workflows, equal to the templates
+# check-repo.sh DIR: checks that the git repo at DIR has the three bot-flow callers of
+# this repo's templates/workflows (sync-fork.yml, mirror.yml, prumo.yml) in .github/workflows, equal to the templates
 # except for the comments after the first line and the bot-flow tag
 # (rolfsimoes/gh-bot-flow/<path>@vX.Y.Z), with one tag
 # in all of them (but with a .prumo.toml at the top of DIR, prumo.yml and check.yml must call
 # rolfsimoes/prumo/check@vX.Y.Z in a uses: line, check.yml with the release scope and the tag, and
-# prumo.yml not the old action of this repo; the rest of the two files is free); .github/dependabot.yml equal to this repo's
-# templates/dependabot.yml; its own .github/workflows/check.yml (files on disk);
+# prumo.yml not the old action of this repo; the rest of the two files is free); upstream-pr.yml is
+# ignored, with its tag; .github/dependabot.yml equal to this repo's templates/dependabot.yml or to
+# tests/earlier/dependabot.yml; its own .github/workflows/check.yml (files on disk);
 # a root AGENTS.md whose bot-flow section (from <!-- bot-flow --> to <!-- /bot-flow -->) is equal to
-# templates/agents-section.md; and no tracked agent files below its root (AGENTS.md, CLAUDE.md and llms.txt
+# templates/agents-section.md or to a file tests/earlier/agents-section-*.md; and no tracked agent files below its root (AGENTS.md, CLAUDE.md and llms.txt
 # are allowed at the root; node_modules is skipped).
 # Prints one line per problem and exits 1; prints nothing and exits 0 when all is
 # well; exits 2 on wrong usage.
@@ -66,7 +67,7 @@ releases_with_prumo() {
   ' "$1"
 }
 
-for f in sync-fork.yml upstream-pr.yml mirror.yml prumo.yml; do
+for f in sync-fork.yml mirror.yml prumo.yml; do
   if [ ! -f "$wf/$f" ]; then
     echo "missing: .github/workflows/$f"
     bad=1
@@ -82,7 +83,7 @@ for f in sync-fork.yml upstream-pr.yml mirror.yml prumo.yml; do
 done
 
 # All bot-flow refs of the callers use one tag (prumo.yml is not read when .prumo.toml exists).
-tags=$(for f in sync-fork.yml upstream-pr.yml mirror.yml prumo.yml; do
+tags=$(for f in sync-fork.yml mirror.yml prumo.yml; do
   [ ! -f "$wf/$f" ] || { [ "$f" = prumo.yml ] && [ -f .prumo.toml ]; } || grep -Eo 'rolfsimoes/gh-bot-flow/[A-Za-z0-9_./-]+@v[0-9]+\.[0-9]+\.[0-9]+' "$wf/$f" || true
 done | sed -E 's/.*@//' | sort -u)
 if [ "$(printf '%s\n' "$tags" | grep -c .)" -gt 1 ]; then
@@ -103,19 +104,30 @@ fi
 if [ ! -f .github/dependabot.yml ]; then
   echo "missing: .github/dependabot.yml"
   bad=1
-elif ! cmp -s "$ROOT/templates/dependabot.yml" .github/dependabot.yml; then
+elif ! cmp -s "$ROOT/templates/dependabot.yml" .github/dependabot.yml \
+  && ! cmp -s "$ROOT/tests/earlier/dependabot.yml" .github/dependabot.yml; then
   echo "differs from bot-flow: .github/dependabot.yml"
   bad=1
 fi
 
-if [ ! -f AGENTS.md ] || ! cmp -s <(awk -v s='<!-- bot-flow -->' -v e='<!-- /bot-flow -->' \
-  '$0 == s { p = 1 } p { print } p && $0 == e { exit }' AGENTS.md) "$ROOT/templates/agents-section.md"; then
+sec=$(mktemp) || exit 2
+trap 'rm -f "$sec"' EXIT
+# The section of AGENTS.md is the template, or the one of an earlier version in tests/earlier.
+section_ok=0
+if [ -f AGENTS.md ]; then
+  awk -v s='<!-- bot-flow -->' -v e='<!-- /bot-flow -->' \
+    '$0 == s { p = 1 } p { print } p && $0 == e { exit }' AGENTS.md >"$sec"
+  for f in "$ROOT/templates/agents-section.md" "$ROOT"/tests/earlier/agents-section-*.md; do
+    if [ -f "$f" ] && cmp -s "$sec" "$f"; then section_ok=1; fi
+  done
+fi
+if [ "$section_ok" = 0 ]; then
   echo "differs from bot-flow: AGENTS.md section"
   bad=1
 fi
 
 list=$(mktemp) || exit 2
-trap 'rm -f "$list"' EXIT
+trap 'rm -f "$list" "$sec"' EXIT
 git ls-files -z | sort -z >"$list" || { echo "check-repo.sh: git ls-files failed" >&2; exit 2; }
 
 while IFS= read -r -d '' p; do

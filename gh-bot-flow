@@ -14,12 +14,17 @@ Set up bot-flow in a GitHub repository.
 USAGE
   gh bot-flow <command> [OWNER/REPO] [-y] [--new-token]
   gh bot-flow import NUMBER [-R OWNER/REPO] [-y]
+  gh bot-flow ready COMMIT [-R OWNER/REPO]
+  gh bot-flow ready hotfix/NAME [-R OWNER/REPO]
+  gh bot-flow release vX.Y.Z [FOLDER] [-R OWNER/REPO]
 
 COMMANDS
   init     Let an agent work on a project, from its own GitHub account
   mirror   Publish the releases of a private repository in a public one
   import   Bring a pull request of the public repository into the private one
   check    Tell if all of it works, and what to do if not
+  ready    Hand a checked commit to the owner, as a pull request
+  release  Show the public files of a version before its tag
 
 Without OWNER/REPO, the command uses the repository of the current folder.
 TEXT
@@ -48,8 +53,9 @@ init_usage() {
   cat <<'TEXT'
 Let an agent work on a project, from its own GitHub account.
 
-The agent works in its own fork of the project, on the branch dev. Each push there opens or updates
-a pull request for you. The agent cannot write to your project.
+The agent works in its own fork of the project, on the branch dev. A push there opens no pull request.
+When its work is checked, the agent runs gh bot-flow ready, and you get one pull request. The agent
+cannot write to your project.
 
 It also adds a short section to the AGENTS.md of the project, so the agent knows this. Run it again
 later in a project that has the agent, and it opens a pull request with that section, with no token.
@@ -594,7 +600,7 @@ tree_add() {
     -F "tree[][content]=@$3" --jq .sha
 }
 
-# add_files: puts the two workflow files and the section of AGENTS.md on dev, in one commit on top of what
+# add_files: puts the workflow file and the section of AGENTS.md on dev, in one commit on top of what
 # is there. Nothing is forced. Without dev, it starts from the project.
 add_files() {
   local dir=$HERE/templates/workflows base dev parent old tree commit file
@@ -608,10 +614,8 @@ add_files() {
     tree=$old
     AG_FROM=fork AG_REF=$parent AG_NAME=$FORK
     agents_read
-    for file in sync-fork.yml upstream-pr.yml; do
-      tree=$(tree_add "$tree" ".github/workflows/$file" "$dir/$file") ||
-        die "could not add the workflow files to $FORK."
-    done
+    tree=$(tree_add "$tree" ".github/workflows/sync-fork.yml" "$dir/sync-fork.yml") ||
+      die "could not add the workflow file to $FORK."
     for file in $(agents_files); do
       tree=$(tree_add "$tree" "$file" "$AGDIR/new-$file") || die "could not add $file to $FORK."
     done
@@ -698,7 +702,7 @@ open_pr() {
   if [ -z "$url" ]; then
     url=$(as_agent api -X POST "repos/$REPO/pulls" -f "title=Let $AGENT work on this project" \
       -f "head=$AGENT:dev" -f "base=$DEFAULT" \
-      -f "body=After this, each push of $AGENT to its branch dev opens a pull request here." \
+      -f "body=After this, $AGENT works on its branch dev, and opens a pull request here with gh bot-flow ready." \
       --jq .html_url 2>/dev/null) ||
       url=$(as_agent api "$find" --jq '.[0].html_url // ""') || return 1
   fi
@@ -713,7 +717,7 @@ init() {
     "Rename it at https://github.com/$REPO/branches"
   secrets=$(gh secret list --repo "$REPO" --json name --jq '.[].name') ||
     die "could not read the secrets of $REPO."
-  if has_file .github/workflows/sync-fork.yml && has_file .github/workflows/upstream-pr.yml; then
+  if has_file .github/workflows/sync-fork.yml; then
     NEED_FILES=0
   fi
   if [ "$NEED_FILES" = 0 ] && [ "$NEW_TOKEN" = 0 ] && grep -qx FORK_SYNC_TOKEN <<<"$secrets"; then
@@ -752,7 +756,7 @@ init() {
   esac
   [ "$allow" = 0 ] || say "  - allow forks of $REPO, only for those who can read it"
   if [ "$HAVE_FORK" = 1 ]; then ok "$FORK exists"; else say "  - create the fork $FORK"; fi
-  say "  - save the token in $FORK and in $REPO"
+  say "  - save the token in $REPO"
   if [ "$NEED_FILES" = 1 ]; then
     say "  - open a pull request in $REPO with the workflow files"
     agents_plan
@@ -768,13 +772,9 @@ init() {
     ok "forks of $REPO are allowed"
   fi
   [ "$HAVE_FORK" = 1 ] || make_fork
-  as_agent api -X PUT "repos/$FORK/actions/permissions" -F enabled=true -f allowed_actions=all --silent ||
-    die "could not enable the workflows of $FORK."
-  printf '%s' "$TOKEN" | as_agent secret set UPSTREAM_PR_TOKEN --repo "$FORK" >/dev/null ||
-    die "could not save the token in $FORK."
   printf '%s' "$TOKEN" | gh secret set FORK_SYNC_TOKEN --repo "$REPO" >/dev/null ||
     die "could not save the token in $REPO."
-  ok "the token is saved in both places"
+  ok "the token is saved in $REPO"
   add_files
   if [ "$NEED_FILES" = 1 ]; then
     pr=$(open_pr) || die "could not open the pull request in $REPO." "Run this again."
@@ -788,8 +788,7 @@ init() {
   say "The agent works in its fork, on the branch dev:"
   say "  git clone --branch dev https://github.com/$FORK.git"
   say
-  say "If a push does not open a pull request, sign in as $AGENT and enable the workflows:"
-  say "  https://github.com/$FORK/actions"
+  say "When its work is checked, the agent runs: gh bot-flow ready COMMIT"
   if [ "$PRIVATE" = true ]; then
     say
     say "To run your checks on its pull requests, choose 'Run workflows from fork pull requests':"
@@ -1030,21 +1029,23 @@ check_agents_md() {
 # saved NAME: when the secret was saved, from SECRETS, or nothing.
 saved() { sed -n "s/^$1 //p" <<<"$SECRETS"; }
 
-# The agent is who opened the last pull request from the branch dev of a fork, and has a role here.
+# The agent is who opened the last pull request from the branch dev, bot-flow-pr or bot-flow-hotfix/* of a fork,
+# and has a role here. Nothing here looks at the fork: its secrets and runs do not matter.
 check_agent() {
   local token='' fork status ahead open fix="Its token may have expired: gh bot-flow init $REPO --new-token"
   say
   say "Agent"
-  if [ "$HAS_SYNC$HAS_PR" = 00 ]; then
+  if [ "$HAS_SYNC" = 0 ] && [ "$HAS_PR" = 0 ]; then
     note "not set up" "To set it up: gh bot-flow init $REPO"
     return 0
   fi
-  if [ "$HAS_SYNC$HAS_PR" = 11 ]; then
-    good "the workflow files are in place"
+  if [ "$HAS_SYNC" = 1 ]; then
+    good "the workflow file is in place"
     check_agents_md
   else
-    bad "sync-fork.yml or upstream-pr.yml is missing" "Run: gh bot-flow init $REPO"
+    bad "sync-fork.yml is missing" "Run: gh bot-flow init $REPO"
   fi
+  [ "$HAS_PR" = 0 ] || note "upstream-pr.yml is no longer needed" "Remove it in the next pull request."
   if [ "$ADMIN" = true ]; then
     token=$(saved FORK_SYNC_TOKEN)
     if [ -n "$token" ]; then
@@ -1058,12 +1059,13 @@ check_agent() {
   [ "$HAS_SYNC" = 0 ] || check_run "$REPO" sync-fork.yml "$DEFAULT" "$token" "updating the fork" "$fix"
 
   look "repos/$REPO/pulls?state=all&sort=created&direction=desc&per_page=100" '[.[]
-    | select(.head.ref == "dev" and (.head.repo.fork // false))
+    | select((.head.ref == "dev" or .head.ref == "bot-flow-pr" or (.head.ref | startswith("bot-flow-hotfix/")))
+      and (.head.repo.fork // false))
     | select(.author_association | IN("COLLABORATOR", "MEMBER", "OWNER"))][0].head.repo.full_name // ""' ||
     GOT=''
   fork=$GOT
   if [ -z "$fork" ]; then
-    unseen "the fork: no pull request came from the branch dev of a fork"
+    unseen "the fork: no pull request came from the branch dev or bot-flow-pr of a fork"
     return 0
   fi
   AGENT=${fork%%/*}
@@ -1074,24 +1076,6 @@ check_agent() {
       *) note "$AGENT can write to $REPO (role: $GOT)" "Choose Triage: https://github.com/$REPO/settings/access" ;;
     esac
   fi
-  if ! look "repos/$fork" '.permissions.admin // false'; then
-    unseen "the fork $fork: $ME cannot see it" "Run this also signed in as $AGENT."
-    return 0
-  fi
-  token=''
-  if [ "$GOT" = true ]; then
-    look "repos/$fork/actions/secrets?per_page=100" \
-      '.secrets[] | select(.name == "UPSTREAM_PR_TOKEN") | .updated_at' || GOT=''
-    token=$GOT
-    if [ -n "$token" ]; then
-      good "the token is saved in $fork"
-    else
-      bad "the secret UPSTREAM_PR_TOKEN is missing in $fork" "Run: gh bot-flow init $REPO --new-token"
-    fi
-  else
-    unseen "the token in $fork: only $AGENT can see if it is there"
-  fi
-  check_run "$fork" upstream-pr.yml dev "$token" "opening pull requests" "$fix"
 
   if look "repos/$REPO/compare/$DEFAULT...$AGENT:$DEFAULT" .status; then
     status=$GOT
@@ -1106,12 +1090,16 @@ check_agent() {
     return 0
   fi
   ahead=$GOT
-  look "repos/$REPO/pulls?state=open&head=$AGENT:dev" '.[0].html_url // ""' || GOT=''
+  look "repos/$REPO/pulls?state=open&per_page=100" '.[]
+    | select(.head.label == "'"$AGENT"':dev" or .head.label == "'"$AGENT"':bot-flow-pr"
+      or (.head.label | startswith("'"$AGENT"':bot-flow-hotfix/")))
+    | (if .draft then "a draft is not ready yet: " else "a pull request waits for you: " end) + .html_url' ||
+    GOT=''
   open=$GOT
   if [ -n "$open" ]; then
-    note "a pull request waits for you: $open"
+    while IFS= read -r status; do note "$status"; done <<<"$open"
   elif [ "$ahead" != 0 ]; then
-    note "dev has work and no open pull request" "The next push to dev opens one."
+    note "dev has work that is not in a pull request yet" "When it is checked, the agent runs: gh bot-flow ready COMMIT"
   fi
 }
 
@@ -1171,7 +1159,7 @@ check() {
   PROBLEMS=0 UNSEEN=0 SECRETS='' HAS_SYNC=0 HAS_PR=0 HAS_MIRROR=0 HAS_CHECK=0
   read_project check "bot-flow works only in an organization." "$@"
   if has_file .github/workflows/sync-fork.yml; then HAS_SYNC=1; files+=(sync-fork.yml); fi
-  if has_file .github/workflows/upstream-pr.yml; then HAS_PR=1; files+=(upstream-pr.yml); fi
+  if has_file .github/workflows/upstream-pr.yml; then HAS_PR=1; fi
   if has_file .github/workflows/mirror.yml; then HAS_MIRROR=1; files+=(mirror.yml); fi
   if has_file .github/workflows/check.yml; then HAS_CHECK=1; fi
   if [ "$ADMIN" = true ]; then
@@ -1192,9 +1180,18 @@ check() {
   esac
 }
 
+# pace_file: loads the commands ready and release. Only these two need the file.
+pace_file() {
+  [ -f "$HERE/commands/pace.sh" ] || die "the file commands/pace.sh is missing next to gh-bot-flow."
+  # shellcheck source=/dev/null
+  . "$HERE/commands/pace.sh"
+}
+
 case ${1:-} in
   check) shift; check "$@" ;;
   init) shift; init "$@" ;;
+  ready) shift; pace_file; ready "$@" ;;
+  release) shift; pace_file; release "$@" ;;
   import) shift; import "$@" ;;
   mirror) shift; mirror "$@" ;;
   '' | -h | --help | help) usage ;;

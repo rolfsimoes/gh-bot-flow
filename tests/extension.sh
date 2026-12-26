@@ -196,6 +196,13 @@ t_mirror_keeps_a_branch_with_an_open_pull_request() {
   mirror_ready; old_branch bot-flow-mirror branch; echo https://github.com/org/app/pull/1 >"$FAKE/pr"
   run mirror org/app --yes; code 0 && log_is "put mirror.yml  put check.yml  " && ! has "delete the old branch"
 }
+t_help_lists_ready_and_release() {
+  run --help; code 0 || return 1
+  ! grep -Eq -- '--exception|--replace' <<<"$OUT" || { echo "# old flags in the help"; return 1; }
+  grep -Fq 'gh bot-flow ready hotfix/NAME [-R OWNER/REPO]' <<<"$OUT" || { echo "# no hotfix form"; return 1; }
+  grep -Eq '^  ready +Hand a checked commit to the owner, as a pull request$' <<<"$OUT" || { echo "# no ready:"; echo "$OUT" | sed 's/^/#   /'; return 1; }
+  grep -Eq '^  release +Show the public files of a version before its tag$' <<<"$OUT" || { echo "# no release:"; echo "$OUT" | sed 's/^/#   /'; return 1; }
+}
 t_help_and_wrong_use() {
   run --help; code 0 && has "COMMANDS" || return 1
   run mirror --help; code 0 && has "FLAGS" || return 1
@@ -206,28 +213,57 @@ t_help_and_wrong_use() {
 # ---------- init ----------
 
 init() { TOKEN_IN=${TOKEN_IN-agent-token} run init org/app --yes "$@"; }
-ALL_STEPS="triage accept fork actions secret-fork secret-project parents[]=abc dev=new-commit pr "
+ALL_STEPS="triage accept fork secret-project parents[]=abc dev=new-commit pr "
 t_init_does_every_step() {
   init
   code 0 && log_is "$ALL_STEPS" && has "https://github.com/org/app/pull/1" &&
     has "git clone --branch dev https://github.com/bob/app.git" &&
-    [ "$(cat "$FAKE/saved-fork" "$FAKE/saved-project")" = agent-tokenagent-token ]
+    [ "$(cat "$FAKE/saved-project")" = agent-token ]
+}
+# The token is saved only in the project: nothing is saved in the fork, and its workflows are not enabled.
+t_init_saves_the_token_only_in_the_project() {
+  init
+  code 0 && logged secret-project && ! logged secret-fork && ! logged actions && [ ! -e "$FAKE/saved-fork" ] &&
+    [ ! -e "$FAKE/fork-looked" ] && ! has "both places" && ! has "bob/app and in"
+}
+t_init_opens_the_first_pull_request_with_the_new_text() {
+  init
+  code 0 && [ "$(cat "$FAKE/pr-title")" = "Let bob work on this project" ] &&
+    [ "$(cat "$FAKE/pr-body")" = "After this, bob works on its branch dev, and opens a pull request here with gh bot-flow ready." ]
+}
+t_init_ends_by_telling_the_agent_to_run_ready() {
+  init
+  code 0 && has "When its work is checked, the agent runs: gh bot-flow ready COMMIT" &&
+    has "Run workflows from fork pull requests" && has "https://github.com/org/app/settings/actions" &&
+    ! has "If a push does not open" && ! has "enable the workflows" && ! grep -q "bob/app/actions" <<<"$OUT"
 }
 t_init_never_shows_the_token() { init; code 0 && ! grep -q agent-token <<<"$OUT"; }
 t_init_without_a_yes_changes_nothing() { TOKEN_IN=agent-token run init org/app; code 1 && log_is ""; }
 t_init_again_before_the_merge_uses_the_same_pull_request() {
   init; echo triage >"$FAKE/role"; : >"$FAKE/log"; init
-  code 0 && log_is "actions secret-fork secret-project " && has "pull/1"
+  code 0 && log_is "secret-project " && has "pull/1"
 }
 t_init_again_after_the_merge_asks_for_nothing() {
+  touch "$FAKE/main-sync-fork.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
+  fresh >"$FAKE/main-AGENTS.md"
+  TOKEN_IN='' run init org/app; code 0 && log_is "" && has "already works"
+}
+# A project of an earlier version has both files, and is complete too.
+t_init_again_with_both_workflow_files_asks_for_nothing() {
   touch "$FAKE/main-sync-fork.yml" "$FAKE/main-upstream-pr.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
   fresh >"$FAKE/main-AGENTS.md"
   TOKEN_IN='' run init org/app; code 0 && log_is "" && has "already works"
 }
-t_init_new_token_replaces_both() {
-  touch "$FAKE/main-sync-fork.yml" "$FAKE/main-upstream-pr.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
+# Only sync-fork.yml counts: a project with only the old file is not complete.
+t_init_with_only_upstream_pr_yml_adds_sync_fork_yml() {
+  touch "$FAKE/main-upstream-pr.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"; fresh >"$FAKE/main-AGENTS.md"
+  init
+  code 0 && [ -e "$FAKE/tree-.github_workflows_sync-fork.yml" ] && ! has "already works"
+}
+t_init_new_token_replaces_the_saved_one() {
+  touch "$FAKE/main-sync-fork.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
   echo triage >"$FAKE/role"; echo "bob/app org/app" >"$FAKE/fork"; echo work >"$FAKE/dev"
-  init --new-token; code 0 && log_is "actions secret-fork secret-project " && [ "$(cat "$FAKE/dev")" = work ]
+  init --new-token; code 0 && log_is "secret-project " && [ "$(cat "$FAKE/dev")" = work ]
 }
 t_init_keeps_the_work_on_dev() {
   echo "bob/app org/app" >"$FAKE/fork"; echo work >"$FAKE/dev"; init
@@ -256,13 +292,16 @@ t_init_refuses_a_main_branch_named_dev() { echo "org/app Organization false true
 t_init_does_not_force_a_fork_with_its_own_commits() { touch "$FAKE/diverged"; init; code 1 && has "commits of its own" && [ ! -e "$FAKE/dev" ]; }
 t_init_tells_when_the_fork_takes_long() { touch "$FAKE/slow"; BOT_FLOW_WAIT=0 init; code 1 && has "still making bob/app"; }
 t_init_help() { run init --help; code 0 && has "FLAGS" && has "signed in as yourself"; }
+t_init_help_tells_to_run_ready_and_not_that_a_push_opens_a_pull_request() {
+  run init --help; code 0 && has "gh bot-flow ready" && ! has "opens or updates"
+}
 
 # ---------- init: the section in AGENTS.md ----------
 
 t_init_creates_agents_md_and_claude_md_in_the_same_commit() {
   init; code 0 && log_is "$ALL_STEPS" && fresh >"$FAKE/exp" && same "$FAKE/tree-AGENTS.md" "$FAKE/exp" &&
     printf '@AGENTS.md\n' >"$FAKE/exp" && same "$FAKE/tree-CLAUDE.md" "$FAKE/exp" &&
-    [ -e "$FAKE/tree-.github_workflows_sync-fork.yml" ] && [ -e "$FAKE/tree-.github_workflows_upstream-pr.yml" ]
+    [ -e "$FAKE/tree-.github_workflows_sync-fork.yml" ] && [ ! -e "$FAKE/tree-.github_workflows_upstream-pr.yml" ]
 }
 t_init_does_not_create_llms_txt() { init; code 0 && [ -e "$FAKE/tree-AGENTS.md" ] && [ ! -e "$FAKE/tree-llms.txt" ]; }
 t_init_adds_the_section_at_the_end_of_agents_md() {
@@ -331,7 +370,7 @@ t_init_never_shows_the_token_with_the_section() { init; code 0 && ! grep -q agen
 
 # second ARGS: a project that has the agent, with no token asked and no token given.
 second() {
-  touch "$FAKE/main-sync-fork.yml" "$FAKE/main-upstream-pr.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
+  touch "$FAKE/main-sync-fork.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
   TOKEN_IN='' run init org/app "$@"
 }
 t_init_again_with_the_section_in_place_changes_nothing() {
@@ -424,7 +463,7 @@ t_init_again_without_the_text_of_the_section_changes_nothing() {
   # A write that fails must not send half a file.
   mkdir "$FAKE/ext"; cp "$ROOT/gh-bot-flow" "$FAKE/ext/"; cp -r "$ROOT/templates" "$FAKE/ext/"
   rm "$FAKE/ext/templates/agents-section.md"; printf '# Rules\n' >"$FAKE/main-AGENTS.md"
-  touch "$FAKE/main-sync-fork.yml" "$FAKE/main-upstream-pr.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
+  touch "$FAKE/main-sync-fork.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
   OUT=$("$FAKE/ext/gh-bot-flow" init org/app --yes 2>&1 </dev/null); CODE=$?
   code 1 && has "AGENTS.md" && log_is ""
 }
@@ -434,7 +473,7 @@ t_init_again_takes_a_section_at_the_end_with_no_final_newline() {
 }
 t_init_again_reads_the_default_branch_of_the_project() {
   echo "org/app Organization false true trunk true true" >"$FAKE/info"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
-  touch "$FAKE/trunk-sync-fork.yml" "$FAKE/trunk-upstream-pr.yml"; sec >"$FAKE/trunk-AGENTS.md"
+  touch "$FAKE/trunk-sync-fork.yml"; sec >"$FAKE/trunk-AGENTS.md"
   TOKEN_IN='' run init org/app; code 0 && log_is "" && has "already works"
 }
 t_init_again_gives_no_note_for_a_claude_md_that_is_agents_md() {
@@ -463,9 +502,9 @@ t_init_stops_at_a_wrong_agents_md_before_the_fork_is_made() {
   printf '<!-- bot-flow -->\nhalf\n' >"$FAKE/main-AGENTS.md"; init; code 1 && has "AGENTS.md" && log_is ""
 }
 t_init_again_with_a_new_token_does_not_open_the_pull_request() {
-  touch "$FAKE/main-sync-fork.yml" "$FAKE/main-upstream-pr.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
+  touch "$FAKE/main-sync-fork.yml"; echo FORK_SYNC_TOKEN >"$FAKE/secrets"
   echo triage >"$FAKE/role"; echo "bob/app org/app" >"$FAKE/fork"; echo work >"$FAKE/dev"
-  init --new-token; code 0 && log_is "actions secret-fork secret-project "
+  init --new-token; code 0 && log_is "secret-project "
 }
 
 # ---------- import ----------
@@ -628,10 +667,22 @@ t_import_help() { run import --help; code 0 && has "NUMBER"; }
 
 # ---------- check ----------
 
-# working: a project with the agent and the mirror, all in order.
+# add_pr NUMBER BRANCH STATE DRAFT [OWNER]: a pull request into org/app from the fork of OWNER (default bob),
+# in pulls.json, as GitHub gives it. A closed one is merged. It is created on the day NUMBER of December 2026.
+add_pr() {
+  local n=$1 branch=$2 state=$3 draft=$4 owner=${5:-bob}
+  [ -s "$FAKE/pulls.json" ] || echo '[]' >"$FAKE/pulls.json"
+  jq --argjson n "$n" --arg b "$branch" --arg s "$state" --argjson d "$draft" --arg o "$owner" \
+    '. + [{number: $n, html_url: "https://github.com/org/app/pull/\($n)", state: $s, draft: $d,
+      created_at: "2026-12-0\($n)T10:00:00Z", merged_at: (if $s == "closed" then "2026-12-0\($n)T12:00:00Z" else null end),
+      author_association: "COLLABORATOR", user: {login: $o},
+      head: {ref: $b, label: "\($o):\($b)", sha: "sha\($n)", repo: {full_name: "\($o)/app", fork: true}}}]' \
+    "$FAKE/pulls.json" >"$FAKE/pulls.tmp" && mv "$FAKE/pulls.tmp" "$FAKE/pulls.json"
+}
+# working: a project with the agent and the mirror, all in order. Its agent opened a pull request from dev, now merged.
 working() {
   local f
-  for f in sync-fork upstream-pr mirror; do
+  for f in sync-fork mirror; do
     cp "$ROOT/templates/workflows/$f.yml" "$FAKE/main-$f.yml"
     echo active >"$FAKE/state-$f"
     echo "success 2026-05-02T10:00:00Z https://github.com/run/$f" >"$FAKE/run-$f"
@@ -640,8 +691,7 @@ working() {
   fresh >"$FAKE/main-AGENTS.md"
   printf '%s\n' "FORK_SYNC_TOKEN 2026-05-01T10:00:00Z" "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"
   echo "v$(cat "$ROOT/VERSION")" >"$FAKE/latest"
-  echo bob/app >"$FAKE/agent-fork"; echo true >"$FAKE/fork-admin"; echo triage >"$FAKE/role"
-  echo 2026-05-01T10:00:00Z >"$FAKE/fork-secret"
+  add_pr 1 dev closed false; echo true >"$FAKE/fork-admin"; echo triage >"$FAKE/role"
   echo identical >"$FAKE/compare-main"; echo 0 >"$FAKE/compare-dev"; echo public >"$FAKE/public"
 }
 check() { run check org/app; log_is "" && code "$1" && has "$2"; }
@@ -651,11 +701,31 @@ t_check_finds_no_problem_and_changes_nothing() {
 t_check_of_a_project_without_bot_flow_is_not_a_problem() {
   check 0 "To set it up: gh bot-flow init org/app" && has "To set it up: gh bot-flow mirror org/app"
 }
-t_check_finds_a_missing_file() { working; rm "$FAKE/main-upstream-pr.yml"; check 1 "upstream-pr.yml is missing"; }
+# The agent part needs only sync-fork.yml.
+t_check_does_not_need_upstream_pr_yml() {
+  working; check 0 "No problems found." && ! grep -q "upstream-pr" <<<"$OUT"
+}
+t_check_notes_an_upstream_pr_yml_that_is_not_needed() {
+  working; printf '# bot-flow\nname: Upstream pull request\n' >"$FAKE/main-upstream-pr.yml"
+  check 0 "  note  upstream-pr.yml is no longer needed" && has "        Remove it in the next pull request." &&
+    has "No problems found."
+}
+# A project of version 0.26.0: the callers are old, and it has the old file and the old secret in its fork.
+t_check_of_a_project_of_0_26_0_gets_the_note_and_no_problem() {
+  working
+  sed -i.bak -E 's#(rolfsimoes/gh-bot-flow/[a-z-]+)@v[0-9.]+#\1@v0.26.0#' "$FAKE/main-sync-fork.yml" "$FAKE/main-mirror.yml"
+  printf '# bot-flow\nname: Upstream pull request\n' >"$FAKE/main-upstream-pr.yml"
+  echo active >"$FAKE/state-upstream-pr"; echo 2026-05-01T10:00:00Z >"$FAKE/fork-secret"
+  echo v0.27.0 >"$FAKE/latest"
+  check 0 "  note  upstream-pr.yml is no longer needed" && has "No problems found." && ! grep -q "FAIL" <<<"$OUT"
+}
+# Nothing looks at the secret or the runs of the fork.
+t_check_does_not_look_at_the_secret_or_the_runs_of_the_fork() {
+  working; check 0 "No problems found." && [ ! -e "$FAKE/fork-looked" ] && ! has "UPSTREAM_PR_TOKEN"
+}
 t_check_finds_a_missing_token_in_the_project() {
   working; echo "MIRROR_TOKEN 2026-05-01T10:00:00Z" >"$FAKE/secrets"; check 1 "FORK_SYNC_TOKEN is missing"
 }
-t_check_finds_a_missing_token_in_the_fork() { working; rm "$FAKE/fork-secret"; check 1 "UPSTREAM_PR_TOKEN is missing"; }
 t_check_finds_a_failed_run() {
   working; echo "failure 2026-05-03T10:00:00Z https://github.com/run/9" >"$FAKE/run-sync-fork"
   check 1 "it failed on 2026-05-03" && has "https://github.com/run/9" && has "init org/app --new-token" &&
@@ -665,16 +735,58 @@ t_check_does_not_blame_a_token_replaced_after_the_failure() {
   working; echo "failure 2026-04-03T10:00:00Z https://github.com/run/9" >"$FAKE/run-sync-fork"
   check 0 "before the token was replaced"
 }
-t_check_finds_a_disabled_workflow() { working; echo disabled_manually >"$FAKE/state-upstream-pr"; check 1 "upstream-pr.yml is disabled in bob/app"; }
+t_check_finds_a_disabled_workflow() { working; echo disabled_manually >"$FAKE/state-sync-fork"; check 1 "sync-fork.yml is disabled in org/app"; }
 t_check_finds_a_fork_that_is_behind() { working; echo behind >"$FAKE/compare-main"; check 1 "is behind org/app"; }
 t_check_finds_a_fork_with_its_own_commits() { working; echo diverged >"$FAKE/compare-main"; check 1 "commits of its own"; }
 t_check_finds_a_fork_without_dev() { working; rm "$FAKE/compare-dev"; check 1 "no branch dev"; }
 t_check_notes_an_agent_that_can_write() { working; echo write >"$FAKE/role"; check 0 "bob can write to org/app"; }
 t_check_shows_what_waits_for_the_user() {
-  working; echo https://github.com/org/app/pull/3 >"$FAKE/pr"; echo 1 >"$FAKE/compare-dev"; echo v1.2.0 >"$FAKE/drafts"
+  working; add_pr 3 dev open false; echo 1 >"$FAKE/compare-dev"; echo v1.2.0 >"$FAKE/drafts"
   check 0 "waits for you: https://github.com/org/app/pull/3" && has "a draft waits for you: v1.2.0"
 }
-t_check_notes_work_without_a_pull_request() { working; echo 2 >"$FAKE/compare-dev"; check 0 "no open pull request"; }
+t_check_counts_a_ready_pull_request_from_bot_flow_pr() {
+  working; add_pr 3 bot-flow-pr open false; echo 1 >"$FAKE/compare-dev"
+  check 0 "  note  a pull request waits for you: https://github.com/org/app/pull/3" && ! has "not ready yet"
+}
+t_check_counts_a_pull_request_from_a_hotfix_branch() {
+  working; add_pr 3 bot-flow-hotfix/bug open false; echo 0 >"$FAKE/compare-dev"
+  check 0 "  note  a pull request waits for you: https://github.com/org/app/pull/3"
+}
+t_check_takes_the_agent_from_a_hotfix_branch() {
+  working; echo '[]' >"$FAKE/pulls.json"; add_pr 2 bot-flow-hotfix/bug closed false
+  check 0 "bob can read org/app, and not write"
+}
+t_check_says_a_draft_is_not_ready_yet() {
+  working; add_pr 3 bot-flow-pr open true; echo 1 >"$FAKE/compare-dev"
+  check 0 "  note  a draft is not ready yet: https://github.com/org/app/pull/3" &&
+    ! grep -q "waits for you: https://github.com/org/app/pull/3" <<<"$OUT"
+}
+t_check_says_a_draft_from_dev_is_not_ready_yet() {
+  working; add_pr 3 dev open true; echo 1 >"$FAKE/compare-dev"
+  check 0 "  note  a draft is not ready yet: https://github.com/org/app/pull/3"
+}
+t_check_notes_work_without_a_pull_request() {
+  working; echo 2 >"$FAKE/compare-dev"
+  check 0 "  note  dev has work that is not in a pull request yet" &&
+    has "        When it is checked, the agent runs: gh bot-flow ready COMMIT" && ! has "The next push to dev opens one"
+}
+t_check_does_not_note_work_that_has_a_pull_request() {
+  working; add_pr 3 bot-flow-pr open true; echo 2 >"$FAKE/compare-dev"
+  check 0 "a draft is not ready yet" && ! has "not in a pull request yet"
+}
+# The agent is who opened the last pull request from dev or bot-flow-pr of a fork.
+t_check_takes_the_agent_from_a_pull_request_of_bot_flow_pr() {
+  working; echo '[]' >"$FAKE/pulls.json"; add_pr 2 bot-flow-pr closed false
+  check 0 "bob can read org/app, and not write"
+}
+t_check_takes_the_agent_of_the_last_pull_request() {
+  working; echo '[]' >"$FAKE/pulls.json"; add_pr 1 dev closed false eve; add_pr 2 bot-flow-pr closed false
+  check 0 "bob can read org/app, and not write" && ! grep -q "eve/app" <<<"$OUT"
+}
+t_check_ignores_a_pull_request_from_another_branch_of_a_fork() {
+  working; echo '[]' >"$FAKE/pulls.json"; add_pr 2 fix-typo closed false
+  run check org/app; code 0 && ! has "bob can read" && has "Lines with ?"
+}
 t_check_notes_an_old_version() { working; echo v99.0.0 >"$FAKE/latest"; check 0 "not on the latest bot-flow, v99.0.0: sync-fork.yml"; }
 t_check_notes_a_mirror_file_without_links() {
   working; sed -i.bak '/pull-requests: read/d' "$FAKE/main-mirror.yml"; check 0 "cannot mark contributions as merged"
@@ -699,7 +811,7 @@ t_check_stops_at_a_network_failure_for_the_public_repository() {
 }
 t_check_says_what_the_account_cannot_see() {
   working; echo "org/app Organization false false main true true" >"$FAKE/info"; rm "$FAKE/fork-admin"
-  check 0 "only an administrator can see" && has "the fork bob/app: ana cannot see it" && has "Lines with ?"
+  check 0 "only an administrator can see" && has "Lines with ?"
 }
 t_check_of_the_fork_goes_to_the_project() { working; run check bob/app; code 0 && has "org/app, seen by ana"; }
 t_check_does_not_take_a_network_failure_for_a_problem() {
@@ -723,9 +835,6 @@ t_check_notes_an_outdated_section() {
 t_check_accepts_text_around_the_section() {
   working; { printf 'intro\n\n'; sec; printf '\nafter\n'; } >"$FAKE/main-AGENTS.md"
   check 0 "AGENTS.md tells how a change gets in"
-}
-t_check_says_nothing_of_agents_md_when_a_workflow_file_is_missing() {
-  working; rm "$FAKE/main-upstream-pr.yml"; check 1 "upstream-pr.yml is missing" && ! grep -q "AGENTS.md" <<<"$OUT"
 }
 t_check_says_nothing_of_agents_md_without_bot_flow() { check 0 "To set it up" && ! grep -q "AGENTS.md" <<<"$OUT"; }
 t_check_help() { run check --help; code 0 && has "only reads"; }
