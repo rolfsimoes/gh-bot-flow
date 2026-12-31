@@ -1,30 +1,22 @@
 name: Mirror push
-description: Pushes one release commit to the public mirror and makes a draft release.
+description: >-
+  Pushes one release commit to the public mirror and makes a draft
+  release.
 
-# The address must be the mirror itself: when the repository was moved, its old
-# address leads to the private one, and the action stops before any git call.
-#
-# Runs after the checks passed. Builds the tree again from the list of dropped
-# paths made by mirror-tree and stops unless it equals the checked tree. Then
-# it makes one release commit by the mirror owner on the mirror branch, with
-# the tag of the release, in one atomic push. Pushes are never forced. When the
-# mirror branch moves meanwhile, the commit is made again on the new tip, up to
-# three tries. A mirror tag with other files fails the action. After the push
-# it creates a draft release of the tag in the mirror, when it has none. Its
-# notes are the titles of the first-parent commits since the previous tag,
-# without the (#N) and (+N more) marks; the first release has the notes
-# "First release.".
-#
-# Contributions: a pull request of the mirror that `gh bot-flow import` brought
-# here, and that was merged since the previous tag, becomes one more parent of
-# the release commit. So GitHub marks it as merged. Only the commit that was
-# brought is linked, never a later push. This reads the pull requests of this
-# repository with repo-token (pull-requests: read); without it, the release goes
-# on, unlinked.
+# Runs after the checks passed. It builds the tree again from the list
+# of dropped paths of mirror-tree and stops unless it equals the checked
+# tree. Then it pushes one release commit and the tag to the mirror in
+# one atomic push, never forced, with up to three tries. After it, it
+# makes a draft release when there is none. The address must be the
+# mirror itself: an old address of a moved repository stops the action.
+# Merged contributions of the mirror become parents of the commit; this
+# reads pull requests with repo-token. Without it, the release goes on.
 
 inputs:
   mirror-token:
-    description: Token of the mirror owner, with Contents and Workflows read and write on the mirror.
+    description: >-
+      Token of the mirror owner, with Contents and Workflows read and
+      write on the mirror.
     required: true
   ref-name:
     description: The release tag.
@@ -42,11 +34,15 @@ inputs:
     description: The git tree that the checks ran on, from mirror-tree.
     required: true
   previous:
-    description: The previous release tag, from mirror-tree. Empty for the first release.
+    description: >-
+      The previous release tag, from mirror-tree. Empty for the first
+      release.
     required: false
     default: ''
   repo-token:
-    description: The token of this repository, to link contributions. Empty means no links.
+    description: >-
+      The token of this repository, to link contributions. Empty means
+      no links.
     required: false
     default: ''
 
@@ -82,39 +78,49 @@ runs:
         idx=$(mktemp -u)
         trap 'rm -f "$idx"' EXIT
         GIT_INDEX_FILE=$idx git read-tree "$SHA"
-        GIT_INDEX_FILE=$idx git update-index -z --force-remove --stdin <"$RUNNER_TEMP/mirror-in/dropped"
+        GIT_INDEX_FILE=$idx git update-index -z --force-remove --stdin \
+          <"$RUNNER_TEMP/mirror-in/dropped"
         tree=$(GIT_INDEX_FILE=$idx git write-tree)
         if [ "$tree" != "$CHECKED_TREE" ]; then
-          echo "::error::The tree of $REF_NAME is $tree, not the checked tree $CHECKED_TREE; not mirrored."
+          echo "::error::The tree of $REF_NAME is $tree," \
+            "not the checked tree $CHECKED_TREE; not mirrored."
           exit 1
         fi
 
-        if ! profile=$(GH_TOKEN=$MIRROR_TOKEN gh api user --jq '[.login, (.name // ""), (.email // "")] | @tsv'); then
+        if ! profile=$(GH_TOKEN=$MIRROR_TOKEN gh api user \
+          --jq '[.login, (.name // ""), (.email // "")] | @tsv'); then
           echo "::error::MIRROR_TOKEN was refused or has expired."
           exit 1
         fi
-        # Split on tabs one by one: read would merge two tabs around an empty name.
+        # Split on tabs one by one: read would merge two tabs around an
+        # empty name.
         owner=${profile%%$'\t'*}
         rest=${profile#*$'\t'}
         name=${rest%%$'\t'*}
         email=${rest#*$'\t'}
         if [ -z "$email" ]; then
-          echo "::error::The profile of $owner has no public email; the release commit needs one."
+          echo "::error::The profile of $owner has no public email;" \
+            "the release commit needs one."
           exit 1
         fi
         [ -n "$name" ] || name=$owner
         url="https://github.com/$owner/$REPO_NAME.git"
         # cannot_read: ends the job when the mirror does not answer.
         cannot_read() {
-          echo "::error::Cannot read $owner/$REPO_NAME. Check that it exists and that MIRROR_TOKEN has access to it."
+          echo "::error::Cannot read $owner/$REPO_NAME. Check that it" \
+            "exists and that MIRROR_TOKEN has access to it."
           exit 1
         }
-        # GitHub leads the old address of a moved repository to the new one, which is private.
-        found=$(GH_TOKEN=$MIRROR_TOKEN gh api "repos/$owner/$REPO_NAME" --jq '.full_name // empty') || cannot_read
+        # GitHub leads the old address of a moved repository to the new
+        # one, which is private.
+        found=$(GH_TOKEN=$MIRROR_TOKEN gh api "repos/$owner/$REPO_NAME" \
+          --jq '.full_name // empty') || cannot_read
         [[ $found =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || cannot_read
         mirror=$owner/$REPO_NAME
         if [ "${found,,}" != "${mirror,,}" ]; then
-          echo "::error::$owner/$REPO_NAME is the old address of $found, and there is no public repository. Create it: gh bot-flow mirror $GITHUB_REPOSITORY"
+          echo "::error::$owner/$REPO_NAME is the old address of $found," \
+            "and there is no public repository." \
+            "Create it: gh bot-flow mirror $GITHUB_REPOSITORY"
           exit 1
         fi
         # git asks gh for the credential; gh reads the token from GH_TOKEN.
@@ -124,11 +130,13 @@ runs:
         fi
 
         # The branch of the mirror is its HEAD; an empty mirror takes ours.
-        if ! head=$(GH_TOKEN=$MIRROR_TOKEN git ls-remote --symref "$url" HEAD); then
+        if ! head=$(GH_TOKEN=$MIRROR_TOKEN git ls-remote --symref "$url" \
+          HEAD); then
           cannot_read
         fi
         head_ref=refs/heads/$DEFAULT_BRANCH
-        if awk '$2 == "HEAD" && $1 != "ref:" { f = 1 } END { exit !f }' <<<"$head"; then
+        if awk '$2 == "HEAD" && $1 != "ref:" { f = 1 } END { exit !f }' \
+          <<<"$head"; then
           sym=$(awk '$1 == "ref:" && $3 == "HEAD" { print $2 }' <<<"$head")
           [ -z "$sym" ] || head_ref=$sym
         fi
@@ -141,44 +149,62 @@ runs:
         export GIT_COMMITTER_NAME=$name GIT_COMMITTER_EMAIL=$email
         tag_ref=refs/tags/$REF_NAME
 
-        # release: a draft release in the mirror, when there is none yet. Its notes are the
-        # titles of the commits since the previous tag, without the (#N) and (+N more) marks.
+        # release: a draft release in the mirror, when there is none yet.
+        # Its notes are the titles of the commits since the previous tag,
+        # without the (#N) and (+N more) marks.
         release() {
           local notes=$RUNNER_TEMP/release-notes.md
           if [ -z "$PREVIOUS" ]; then
             echo "First release." >"$notes"
           else
             git log --first-parent --format=%s "refs/tags/$PREVIOUS..$SHA" |
-              sed -E 's/ \(#[0-9]+\)$//; s/ \(\+[0-9]+ more\)$//; s/^/- /' >"$notes"
+              sed -E 's/ \(#[0-9]+\)$//; s/ \(\+[0-9]+ more\)$//; s/^/- /' \
+              >"$notes"
           fi
           [ ${#thanks[@]} -eq 0 ] || printf '\n%s\n' "${thanks[@]}" >>"$notes"
-          if GH_TOKEN=$MIRROR_TOKEN gh release view "$REF_NAME" --repo "$owner/$REPO_NAME" >/dev/null 2>&1; then
+          if GH_TOKEN=$MIRROR_TOKEN gh release view "$REF_NAME" \
+            --repo "$owner/$REPO_NAME" >/dev/null 2>&1; then
             echo "Release $REF_NAME of $owner/$REPO_NAME exists."
             return 0
           fi
-          if ! GH_TOKEN=$MIRROR_TOKEN gh release create "$REF_NAME" --repo "$owner/$REPO_NAME" --draft --title "$REF_NAME" --notes-file "$notes"; then
-            echo "::error::Could not create the draft release $REF_NAME in $owner/$REPO_NAME."
+          if ! GH_TOKEN=$MIRROR_TOKEN gh release create "$REF_NAME" \
+            --repo "$owner/$REPO_NAME" --draft --title "$REF_NAME" \
+            --notes-file "$notes"; then
+            echo "::error::Could not create the draft release $REF_NAME" \
+              "in $owner/$REPO_NAME."
             exit 1
           fi
           echo "Created the draft release $REF_NAME in $owner/$REPO_NAME."
         }
 
-        # contributions: prints "NUMBER SHA LOGIN" of each contribution merged in this release. The
-        # line "Contribution:" is in the commits of its pull request here.
+        # contributions: prints "NUMBER SHA LOGIN" of each contribution
+        # merged in this release. The line "Contribution:" is in the
+        # commits of its pull request here.
         contributions() {
           local merged number commit line mark
           [ -n "$REPO_TOKEN" ] || return 0
-          merged=$(GH_TOKEN=$REPO_TOKEN gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=closed&per_page=100" \
-            --jq '.[] | select(.merged_at != null and .head.user.login == .base.user.login)
-              | select(.head.ref | test("^contribution-[0-9]+$")) | "\(.number) \(.merge_commit_sha)"') || return 1
-          mark="^Contribution: $owner/$REPO_NAME#([0-9]+) ([0-9a-f]{40}) by ([A-Za-z0-9-]+)(\[bot\])?$"
+          merged=$(GH_TOKEN=$REPO_TOKEN gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/pulls?state=closed&per_page=100" \
+            --jq '.[] | select(.merged_at != null
+                and .head.user.login == .base.user.login)
+              | select(.head.ref | test("^contribution-[0-9]+$"))
+              | "\(.number) \(.merge_commit_sha)"') || return 1
+          mark="^Contribution: $owner/$REPO_NAME#([0-9]+) ([0-9a-f]{40})"
+          mark="$mark by ([A-Za-z0-9-]+)(\[bot\])?$"
           while read -r number commit; do
             [ -n "$number" ] || continue
-            git merge-base --is-ancestor "$commit" "$SHA" 2>/dev/null || continue
-            if [ -n "$PREVIOUS" ] && git merge-base --is-ancestor "$commit" "refs/tags/$PREVIOUS"; then continue; fi
-            line=$(GH_TOKEN=$REPO_TOKEN gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/commits?per_page=100" \
-              --jq '.[].commit.message' | grep -E "$mark" | tail -n 1) || continue
-            [[ $line =~ $mark ]] && echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
+            git merge-base --is-ancestor "$commit" "$SHA" 2>/dev/null ||
+              continue
+            if [ -n "$PREVIOUS" ] &&
+              git merge-base --is-ancestor "$commit" "refs/tags/$PREVIOUS"; then
+              continue
+            fi
+            line=$(GH_TOKEN=$REPO_TOKEN gh api --paginate \
+              "repos/$GITHUB_REPOSITORY/pulls/$number/commits?per_page=100" \
+              --jq '.[].commit.message' | grep -E "$mark" | tail -n 1) ||
+              continue
+            [[ $line =~ $mark ]] &&
+              echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
           done <<<"$merged"
           return 0
         }
@@ -186,49 +212,71 @@ runs:
         if found=$(contributions); then
           while read -r number commit login; do
             [ -n "$number" ] || continue
-            if ! GH_TOKEN=$MIRROR_TOKEN git fetch --no-tags "$url" "$commit"; then
-              echo "::warning::Could not read the contribution #$number; it is not linked."
+            if ! GH_TOKEN=$MIRROR_TOKEN git fetch --no-tags "$url" \
+              "$commit"; then
+              echo "::warning::Could not read the contribution #$number;" \
+                "it is not linked."
               continue
             fi
             links+=("$commit")
             thanks+=("Thanks to @$login for #$number.")
           done <<<"$found"
         else
-          echo "::warning::Cannot read the pull requests of $GITHUB_REPOSITORY, so contributions are not linked. The workflow needs the permission pull-requests: read."
+          echo "::warning::Cannot read the pull requests of" \
+            "$GITHUB_REPOSITORY, so contributions are not linked." \
+            "The workflow needs the permission pull-requests: read."
         fi
 
         for try in 1 2 3; do
           if ! remote=$(GH_TOKEN=$MIRROR_TOKEN git ls-remote "$url"); then
-            echo "::error::Cannot read $owner/$REPO_NAME. Check that MIRROR_TOKEN has access to it."
+            echo "::error::Cannot read $owner/$REPO_NAME." \
+              "Check that MIRROR_TOKEN has access to it."
             exit 1
           fi
-          # A tag of this name in the mirror: the release is there, or it is another one.
-          # A refused push may have reached the server, so this runs on every try.
+          # A tag of this name in the mirror: the release is there, or
+          # it is another one. A refused push may have reached the
+          # server, so this runs on every try.
           if has_ref "$remote" "$tag_ref"; then
-            GH_TOKEN=$MIRROR_TOKEN git fetch --no-tags "$url" "+$tag_ref:refs/mirror/tags/$REF_NAME" || { echo "::error::Could not read tag $REF_NAME of $owner/$REPO_NAME."; exit 1; }
-            if [ "$(git rev-parse "refs/mirror/tags/$REF_NAME^{tree}")" = "$tree" ]; then
+            GH_TOKEN=$MIRROR_TOKEN git fetch --no-tags "$url" \
+              "+$tag_ref:refs/mirror/tags/$REF_NAME" || {
+              echo "::error::Could not read tag $REF_NAME of" \
+                "$owner/$REPO_NAME."
+              exit 1
+            }
+            mirror_tree=$(git rev-parse "refs/mirror/tags/$REF_NAME^{tree}") \
+              || mirror_tree=''
+            if [ "$mirror_tree" = "$tree" ]; then
               echo "Release $REF_NAME is already in $owner/$REPO_NAME."
               release
               exit 0
             fi
-            echo "::error::Tag $REF_NAME in $owner/$REPO_NAME has other files. Not replaced."
+            echo "::error::Tag $REF_NAME in $owner/$REPO_NAME has other" \
+              "files. Not replaced."
             exit 1
           fi
           parent=()
           if has_ref "$remote" "$head_ref"; then
-            GH_TOKEN=$MIRROR_TOKEN git fetch --no-tags "$url" "+$head_ref:refs/mirror/heads/$branch" || { echo "::error::Could not read $branch of $owner/$REPO_NAME."; exit 1; }
+            GH_TOKEN=$MIRROR_TOKEN git fetch --no-tags "$url" \
+              "+$head_ref:refs/mirror/heads/$branch" || {
+              echo "::error::Could not read $branch of $owner/$REPO_NAME."
+              exit 1
+            }
             parent=(-p "$(git rev-parse "refs/mirror/heads/$branch^{commit}")")
             for commit in "${links[@]}"; do
-              git merge-base --is-ancestor "$commit" "${parent[1]}" || parent+=(-p "$commit")
+              git merge-base --is-ancestor "$commit" "${parent[1]}" ||
+                parent+=(-p "$commit")
             done
           fi
           new=$(git commit-tree "$tree" "${parent[@]}" -m "Release $REF_NAME")
-          if GH_TOKEN=$MIRROR_TOKEN git push --atomic "$url" "$new:refs/heads/$branch" "$new:refs/tags/$REF_NAME"; then
-            echo "Pushed release $REF_NAME to $branch and tag $REF_NAME of $owner/$REPO_NAME."
+          if GH_TOKEN=$MIRROR_TOKEN git push --atomic "$url" \
+            "$new:refs/heads/$branch" "$new:refs/tags/$REF_NAME"; then
+            echo "Pushed release $REF_NAME to $branch and tag $REF_NAME" \
+              "of $owner/$REPO_NAME."
             release
             exit 0
           fi
           echo "Try $try: the mirror refused the release."
         done
-        echo "::error::$owner/$REPO_NAME refused release $REF_NAME three times. Nothing was forced."
+        echo "::error::$owner/$REPO_NAME refused release $REF_NAME" \
+          "three times. Nothing was forced."
         exit 1

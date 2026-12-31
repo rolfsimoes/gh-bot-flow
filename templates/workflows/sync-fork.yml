@@ -2,9 +2,10 @@
 name: Sync fork
 
 # Runs in the upstream repository. Only a push to the default branch starts a
-# job: it moves the fork branch of the same name to the pushed commit. Then the
-# fork branch `dev` keeps only the work that is not accepted yet, on top of the
-# default branch. Pushes to other branches start no job.
+# job: it moves the fork branch of the same name to the pushed commit. Then each
+# work branch whose delivery was merged keeps only the work that is not accepted
+# yet, on top of the default branch; a branch left with nothing is deleted,
+# unless it is kept (dev by default). Pushes to other branches start no job.
 #
 # The action needs no checkout of its own.
 #
@@ -26,11 +27,15 @@ concurrency:
 
 jobs:
   sync:
-    if: ${{ !github.event.repository.fork && github.event.repository.owner.type == 'Organization' && !github.event.deleted && github.ref_name == github.event.repository.default_branch }}
+    if: >-
+      ${{ !github.event.repository.fork
+      && github.event.repository.owner.type == 'Organization'
+      && !github.event.deleted
+      && github.ref_name == github.event.repository.default_branch }}
     runs-on: ubuntu-latest
     steps:
       - name: Sync the fork branch
-        uses: rolfsimoes/gh-bot-flow/sync-fork@v0.27.0
+        uses: rolfsimoes/gh-bot-flow/sync-fork@v0.28.0
         with:
           fork-token: ${{ secrets.FORK_SYNC_TOKEN }}
           repo-name: ${{ github.event.repository.name }}

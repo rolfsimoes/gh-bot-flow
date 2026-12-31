@@ -1,0 +1,62 @@
+# bot-flow
+name: Deliver
+
+# Runs in the fork, on a push to a branch of the list below, or when
+# someone runs gh bot-flow deliver BRANCH. The list is the project's
+# own: names, and prefixes like 'fix/**'. The job `ask` checks that
+# there is something to deliver: not a head the return wrote, not one
+# that main has. Then `check` runs check.yml. Only when it passes,
+# `deliver` puts the head on deliver/BRANCH and opens a draft pull
+# request. The owner marks it ready.
+#
+# Secret UPSTREAM_PR_TOKEN of the fork: a token of the fork owner that
+# can write to the fork, workflow files too, and open pull requests in
+# the project.
+
+on:
+  push:
+    branches: [dev, 'hotfix/**', 'fix/**', 'feat/**', 'perf/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deliver-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  ask:
+    if: ${{ github.event.repository.fork && !github.event.deleted }}
+    runs-on: ubuntu-latest
+    outputs:
+      deliver: ${{ steps.ask.outputs.deliver }}
+    steps:
+      - name: Ask whether there is something to deliver
+        id: ask
+        uses: rolfsimoes/gh-bot-flow/deliver@v0.28.0
+        with:
+          token: ${{ secrets.UPSTREAM_PR_TOKEN }}
+          repository: ${{ github.repository }}
+          branch: ${{ github.ref_name }}
+          commit: ${{ github.sha }}
+          event: ${{ github.event_name }}
+          dry-run: 'true'
+
+  check:
+    needs: ask
+    if: ${{ needs.ask.outputs.deliver == 'true' }}
+    uses: ./.github/workflows/check.yml
+
+  deliver:
+    needs: [ask, check]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deliver
+        uses: rolfsimoes/gh-bot-flow/deliver@v0.28.0
+        with:
+          token: ${{ secrets.UPSTREAM_PR_TOKEN }}
+          repository: ${{ github.repository }}
+          branch: ${{ github.ref_name }}
+          commit: ${{ github.sha }}
+          event: ${{ github.event_name }}

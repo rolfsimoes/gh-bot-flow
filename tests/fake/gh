@@ -1,49 +1,74 @@
 #!/usr/bin/env bash
-# A stand-in for gh: answers from files in $FAKE and writes each change to $FAKE/log.
-# shellcheck disable=SC2015 # each A && B || C here ends the command in both cases
+# A stand-in for gh: answers from files in $FAKE, logs changes to $FAKE/log.
+# shellcheck disable=SC2015 # each A && B || C here ends the command both ways
 set -euo pipefail
 has() { [ -e "$FAKE/$1" ]; }
 log() { printf '%s\n' "$*" >>"$FAKE/log"; }
 no() { echo "gh: $1 (HTTP $2)" >&2; exit 1; }
 all="$*"
-# The fork is not looked at by check: a call to its workflows or secrets leaves the file fork-looked.
-case $all in "api repos/bob/app/actions/"*) touch "$FAKE/fork-looked" ;; esac
+# check does not look at the fork: a call to its workflows or secrets leaves
+# the file fork-looked (init writes to them, and its tests ignore that file).
+case $all in
+  "api repos/bob/app/actions/"* | "api repos/bob/app/secrets"* | \
+    "secret "*"--repo bob/app"*) touch "$FAKE/fork-looked" ;;
+esac
 # mine, agent: the call has the login of the user, or the token of the agent.
-mine() { [ -z "${GH_TOKEN:-}" ] || { echo "fake gh: the agent did: $all" >&2; exit 98; }; }
-agent() { case ${GH_TOKEN:-} in agent*) ;; *) echo "fake gh: not the agent: $all" >&2; exit 98 ;; esac; }
+mine() {
+  [ -z "${GH_TOKEN:-}" ] ||
+    { echo "fake gh: the agent did: $all" >&2; exit 98; }
+}
+agent() {
+  case ${GH_TOKEN:-} in
+    agent*) ;;
+    *) echo "fake gh: not the agent: $all" >&2; exit 98 ;;
+  esac
+}
 # gives FILE: the answer is in the file, or it is a 404.
 gives() { has "$1" && cat "$FAKE/$1" || no "Not Found" 404; }
-# head_of NAME MARK: the sha of the branch NAME, which exists when the file MARK does. The sha is in
-# head-NAME, or a made-up one.
+# head_of NAME MARK: the sha of the branch NAME, which exists when the file
+# MARK does. The sha is in head-NAME, or a made-up one.
 # When head-NAME.next exists, the branch moves right after this read.
 head_of() {
   has "$2" || no "Not Found" 404
   has "head-$1" && cat "$FAKE/head-$1" || echo "head-of-$1"
   ! has "head-$1.next" || mv "$FAKE/head-$1.next" "$FAKE/head-$1"
 }
-# closed_of NAME: the closed pull requests of the branch NAME, one line each: the head sha, a space and
-# the merge time (empty when it was not merged). The lines are in closed-NAME.
+# closed_of NAME: the closed pull requests of the branch NAME, one line each:
+# the head sha, a space and the merge time (empty when it was not merged).
+# The lines are in closed-NAME.
 closed_of() { has "closed-$1" && cat "$FAKE/closed-$1" || true; }
-# drop NAME MARK BEFORE: deletes the branch NAME, and the file MARK that tells it exists, when its head is
-# BEFORE. When the file late-push exists, a push with that sha lands right before the deletion.
+# drop NAME MARK BEFORE: deletes the branch NAME, and the file MARK that tells
+# it exists, when its head is BEFORE. When the file late-push exists, a push
+# with that sha lands right before the deletion.
 drop() {
   has "$2" || no "Not Found" 404
   ! has "late-push" || mv "$FAKE/late-push" "$FAKE/head-$1"
-  [ "$(cat "$FAKE/head-$1" 2>/dev/null)" = "$3" ] || no "Something went wrong while executing your query." 200
+  [ "$(cat "$FAKE/head-$1" 2>/dev/null)" = "$3" ] ||
+    no "Something went wrong while executing your query." 200
   rm -f "$FAKE/$2" "$FAKE/head-$1"; log "delete"
 }
-# pulls_api ARGS: the pull requests of org/app. With the token of the agent (init) the answer is the
-# file pr. Otherwise it comes from pulls.json, an array as GitHub gives it, cut by the state, head and
-# direction of the address, and then by the --jq of the call, so that any form of the call works.
+# pulls_api ARGS: the pull requests of org/app. With the token of the agent
+# (init) the answer is the file pr. Otherwise it comes from pulls.json, an
+# array as GitHub gives it, cut by the state, head and direction of the
+# address, and then by the --jq of the call, so that any form of the call
+# works.
 pulls_api() {
   local kv q=${2#*\?} state=open head='' dir=desc expr='' prev='' a
   if [ -n "${GH_TOKEN:-}" ]; then
     agent
+    # pr-sha: the head of the pull request, for a --jq that asks for it.
+    case $all in
+      *head.sha*) has pr-sha && cat "$FAKE/pr-sha" && return 0 ;;
+    esac
     has pr && cat "$FAKE/pr" || echo
     return 0
   fi
   for kv in ${q//&/ }; do
-    case $kv in state=*) state=${kv#state=} ;; head=*) head=${kv#head=} ;; direction=*) dir=${kv#direction=} ;; esac
+    case $kv in
+      state=*) state=${kv#state=} ;;
+      head=*) head=${kv#head=} ;;
+      direction=*) dir=${kv#direction=} ;;
+    esac
   done
   for a in "$@"; do
     [ "$prev" != --jq ] || expr=$a
@@ -51,112 +76,200 @@ pulls_api() {
   done
   has pulls.json || echo '[]' >"$FAKE/pulls.json"
   jq -c --arg state "$state" --arg head "$head" --arg dir "$dir" '
-    [.[] | select($state == "all" or .state == $state) | select($head == "" or .head.label == $head)]
-    | sort_by(.created_at) | if $dir == "desc" then reverse else . end' "$FAKE/pulls.json" | jq -r "${expr:-.}"
+    [.[] | select($state == "all" or .state == $state)
+      | select($head == "" or .head.label == $head)]
+    | sort_by(.created_at) | if $dir == "desc" then reverse else . end' \
+    "$FAKE/pulls.json" | jq -r "${expr:-.}"
 }
 case $all in
   # check: only reads, always with the login of the user
   "api repos/bob/app --jq .parent.full_name") mine; echo org/app ;;
-  "api repos/bob/app --jq [.full_name"*) mine; echo "bob/app User true true main true true" ;;
-  "api repos/bob/app --jq .permissions.admin // false") mine; gives fork-admin ;;
-  "api repos/rolfsimoes/gh-bot-flow/releases/latest --jq .tag_name") mine; gives latest ;;
-  "api repos/org/app/actions/secrets?per_page=100 "*) mine; cat "$FAKE/secrets" ;;
-  "api repos/bob/app/actions/secrets?per_page=100 "*) mine; has fork-secret && cat "$FAKE/fork-secret" || true ;;
-  "api repos/"*"/actions/workflows/"*" --jq .state") mine; f=${2##*/}; gives "state-${f%.yml}" ;;
+  "api repos/bob/app --jq [.full_name"*)
+    mine; echo "bob/app User true true main true true" ;;
+  "api repos/bob/app --jq .permissions.admin // false")
+    mine; gives fork-admin ;;
+  "api repos/rolfsimoes/gh-bot-flow/releases/latest --jq .tag_name")
+    mine; gives latest ;;
+  "api repos/org/app/actions/secrets?per_page=100 "*)
+    mine; cat "$FAKE/secrets" ;;
+  "api repos/bob/app/actions/secrets?per_page=100 "*)
+    mine; has fork-secret && cat "$FAKE/fork-secret" || true ;;
+  "api repos/"*"/actions/workflows/"*" --jq .state")
+    mine; f=${2##*/}; gives "state-${f%.yml}" ;;
   "api repos/"*"/actions/workflows/"*"/runs?"*) mine
     has offline && { echo "error connecting to api.github.com" >&2; exit 1; }
-    f=${2%/runs*}; f=${f##*/}; has "run-${f%.yml}" && cat "$FAKE/run-${f%.yml}" || true ;;
-  "api repos/org/app/compare/main...bob:main --jq .status") mine; gives compare-main ;;
-  "api repos/org/app/compare/main...bob:dev --jq .ahead_by") mine; gives compare-dev ;;
-  "api repos/ana/app/releases?per_page=100 "*) mine; has drafts && cat "$FAKE/drafts" || echo ;;
+    f=${2%/runs*}; f=${f##*/}
+    has "run-${f%.yml}" && cat "$FAKE/run-${f%.yml}" || true ;;
+  "api repos/org/app/compare/main...bob:main --jq .status")
+    mine; gives compare-main ;;
+  "api repos/org/app/compare/main...bob:dev --jq .ahead_by")
+    mine; gives compare-dev ;;
+  "api repos/ana/app/releases?per_page=100 "*)
+    mine; has drafts && cat "$FAKE/drafts" || echo ;;
 
   # import: the git side is real, with local repositories
   "api repos/ana/app/pulls/7 --jq "*) mine; gives public-pr ;;
-  "api --paginate repos/ana/app/pulls/7/files?"*) mine; cat "$FAKE/public-files" ;;
-  "api repos/org/app/pulls?state=all&head=org:contribution-7 "*) mine; has org-pr && cat "$FAKE/org-pr" || true ;;
+  "api --paginate repos/ana/app/pulls/7/files?"*)
+    mine; cat "$FAKE/public-files" ;;
+  "api repos/org/app/pulls?state=all&head=org:contribution-7 "*)
+    mine; has org-pr && cat "$FAKE/org-pr" || true ;;
   "api repos/org/app/git/matching-refs/heads/contribution-7 "*) mine
-    git -C "$FAKE/org.git" for-each-ref --format='%(refname)' refs/heads/contribution-7 ;;
+    git -C "$FAKE/org.git" for-each-ref --format='%(refname)' \
+      refs/heads/contribution-7 ;;
 
   "api user --include")
     f=scopes; case ${GH_TOKEN:-} in agent*) f=agent-scopes ;; esac
-    printf 'HTTP/2.0 200 OK\r\nX-Oauth-Scopes: %s\r\n\r\n{}\n' "$(cat "$FAKE/$f")" ;;
+    printf 'HTTP/2.0 200 OK\r\nX-Oauth-Scopes: %s\r\n\r\n{}\n' \
+      "$(cat "$FAKE/$f")" ;;
   "api user --jq .login")
     if [ -n "${GH_TOKEN:-}" ]; then
-      case $GH_TOKEN in good* | weak*) echo ana ;; other* | agent*) echo bob ;; *) no "Bad credentials" 401 ;; esac
+      case $GH_TOKEN in
+        good* | weak*) echo ana ;;
+        other* | agent*) echo bob ;;
+        *) no "Bad credentials" 401 ;;
+      esac
     else echo ana; fi ;;
   "api user --jq "*) cat "$FAKE/email" ;;
   "api -X POST repos/ana/app/git/refs "*)
-    case $GH_TOKEN in weak*) no "Resource not accessible" 403 ;; *) no "$(cat "$FAKE/refs")" "$(cat "$FAKE/refs")" ;; esac ;;
+    case $GH_TOKEN in
+      weak*) no "Resource not accessible" 403 ;;
+      *) no "$(cat "$FAKE/refs")" "$(cat "$FAKE/refs")" ;;
+    esac ;;
   "api repos/org/app --jq .node_id") mine; echo R_node ;;
   "api repos/org/app --jq "*) cat "$FAKE/info" ;;
-  "api repos/ana/app --jq [.full_name"*) echo "ana/app User false true main false true" ;;
-  # moved: the project left ana for org, so GitHub answers the old address with the new repository
+  "api repos/ana/app --jq [.full_name"*)
+    echo "ana/app User false true main false true" ;;
+  # moved: the project left ana for org, so GitHub answers the old address
+  # with the new repository
   "api repos/ana/app --jq .full_name"*) mine
     has public-403 && no "Forbidden" 403
-    has public-offline && { echo "error connecting to api.github.com" >&2; exit 1; }
-    made=2026-04-01T10:00:00Z; ! has public-made || made=$(cat "$FAKE/public-made")
+    has public-offline &&
+      { echo "error connecting to api.github.com" >&2; exit 1; }
+    made=2026-04-01T10:00:00Z
+    ! has public-made || made=$(cat "$FAKE/public-made")
     if has moved; then echo "$(cat "$FAKE/moved") $made"
-    elif has public; then echo "ana/app $(cat "$FAKE/public") $made"; else no "Not Found" 404; fi ;;
-  "api repos/ana/app/commits?per_page=1 "*) has files || no "Git Repository is empty." 409 ;;
+    elif has public; then echo "ana/app $(cat "$FAKE/public") $made"
+    else no "Not Found" 404; fi ;;
+  "api repos/ana/app/commits?per_page=1 "*)
+    has files || no "Git Repository is empty." 409 ;;
   "api repos/org/app/contents/"*)
     f=${2#repos/org/app/contents/}; f=${f%%\?*}; ref=${2##*=}
-    # a file outside .github/workflows (AGENTS.md, CLAUDE.md, llms.txt) is read with the login of the user
-    case $f in .github/workflows/*) f=${f#.github/workflows/} ;; *.yml) no "Not Found" 404 ;; *) mine ;; esac
+    # a file outside .github/workflows (AGENTS.md, CLAUDE.md, llms.txt) is
+    # read with the login of the user
+    case $f in
+      .github/workflows/*) f=${f#.github/workflows/} ;;
+      *.yml) no "Not Found" 404 ;;
+      *) mine ;;
+    esac
     has "$ref-$f" || no "Not Found" 404
-    case $all in *vnd.github.raw*) cat "$FAKE/$ref-$f" ;; *) echo sha-of-file ;; esac ;;
+    case $all in
+      *vnd.github.raw*) cat "$FAKE/$ref-$f" ;;
+      *) echo sha-of-file ;;
+    esac ;;
   "api -X PUT repos/org/app/contents/"*)
     mine; f=${4##*/}; br=bot-flow-mirror
     for a in "$@"; do case $a in branch=*) br=${a#branch=} ;; esac; done
-    for a in "$@"; do case $a in content=*) printf %s "${a#content=}" | base64 -d >"$FAKE/$br-$f" ;; esac; done
+    for a in "$@"; do
+      case $a in
+        content=*) printf %s "${a#content=}" | base64 -d >"$FAKE/$br-$f" ;;
+      esac
+    done
     log "put $f $(grep -o 'sha=[^ ]*' <<<"$all" || true)" ;;
   # the names alone, or each name with the time it was saved
   "secret list "*"--json name --jq"*) cut -d ' ' -f 1 "$FAKE/secrets" ;;
   "secret list "*) cat "$FAKE/secrets" ;;
-  "secret set MIRROR_TOKEN --repo org/app") cat >"$FAKE/saved"; 
-    sed -i.bak '/^MIRROR_TOKEN/d' "$FAKE/secrets"; echo "MIRROR_TOKEN 2026-06-01T10:00:00Z" >>"$FAKE/secrets"; log "secret" ;;
+  "secret set MIRROR_TOKEN --repo org/app") cat >"$FAKE/saved"
+    sed -i.bak '/^MIRROR_TOKEN/d' "$FAKE/secrets"
+    echo "MIRROR_TOKEN 2026-06-01T10:00:00Z" >>"$FAKE/secrets"
+    log "secret" ;;
   "repo view "*) has folder && cat "$FAKE/folder" || echo org/app ;;
-  "repo create ana/app --public") rm -f "$FAKE/moved"; echo public >"$FAKE/public"
+  "repo create ana/app --public")
+    rm -f "$FAKE/moved"; echo public >"$FAKE/public"
     echo 2026-05-20T10:00:00Z >"$FAKE/public-made"; log "create" ;;
-  "api repos/org/app/git/ref/heads/bot-flow-mirror --silent") has branch || no "Not Found" 404 ;;
+  "api repos/org/app/git/ref/heads/bot-flow-mirror --silent")
+    has branch || no "Not Found" 404 ;;
   "api repos/org/app/git/ref/heads/main --jq .object.sha") echo abc ;;
   # a leftover branch: its head, its closed pull requests, and its deletion
-  "api repos/org/app/git/ref/heads/bot-flow-agents --jq .object.sha") mine; head_of bot-flow-agents agents-branch ;;
-  "api repos/org/app/git/ref/heads/bot-flow-mirror --jq .object.sha") mine; head_of bot-flow-mirror branch ;;
-  "api repos/org/app/pulls?state=closed&head=org:bot-flow-agents&per_page=100 --jq "*) mine; closed_of bot-flow-agents ;;
-  "api repos/org/app/pulls?state=closed&head=org:bot-flow-mirror&per_page=100 --jq "*) mine; closed_of bot-flow-mirror ;;
+  "api repos/org/app/git/ref/heads/bot-flow-agents --jq .object.sha")
+    mine; head_of bot-flow-agents agents-branch ;;
+  "api repos/org/app/git/ref/heads/bot-flow-mirror --jq .object.sha")
+    mine; head_of bot-flow-mirror branch ;;
+  "api repos/org/app/pulls?state=closed&head=org:bot-flow-agents\
+&per_page=100 --jq "*)
+    mine; closed_of bot-flow-agents ;;
+  "api repos/org/app/pulls?state=closed&head=org:bot-flow-mirror\
+&per_page=100 --jq "*)
+    mine; closed_of bot-flow-mirror ;;
   "api graphql "*) mine
     q='' i='' n='' b='' a=''
     for x in "$@"; do
-      case $x in query=*) q=${x#*=} ;; id=*) i=${x#*=} ;; name=*) n=${x#*=} ;; before=*) b=${x#*=} ;; after=*) a=${x#*=} ;; esac
+      case $x in
+        query=*) q=${x#*=} ;;
+        id=*) i=${x#*=} ;;
+        name=*) n=${x#*=} ;;
+        before=*) b=${x#*=} ;;
+        after=*) a=${x#*=} ;;
+      esac
     done
-    case $q in *updateRefs*beforeOid*afterOid*) ;; *) echo "fake gh: odd query" >&2; exit 99 ;; esac
-    [ "$i$a" = R_node0000000000000000000000000000000000000000 ] || { echo "fake gh: odd deletion" >&2; exit 99; }
+    case $q in
+      *updateRefs*beforeOid*afterOid*) ;;
+      *) echo "fake gh: odd query" >&2; exit 99 ;;
+    esac
+    [ "$i$a" = R_node0000000000000000000000000000000000000000 ] ||
+      { echo "fake gh: odd deletion" >&2; exit 99; }
     case $n in
       refs/heads/bot-flow-agents) drop bot-flow-agents agents-branch "$b" ;;
       refs/heads/bot-flow-mirror) drop bot-flow-mirror branch "$b" ;;
       *) echo "fake gh: no branch $n" >&2; exit 99 ;;
     esac ;;
-  # the branch and the pull request of the AGENTS.md section, made with the login of the user
-  "api repos/org/app/git/ref/heads/bot-flow-agents --silent") mine; has agents-branch || no "Not Found" 404 ;;
-  "api -X POST repos/org/app/git/refs -f ref=refs/heads/bot-flow-agents -f sha=abc --silent") mine; touch "$FAKE/agents-branch"; log "branch" ;;
-  "pr list "*"--head bot-flow-agents "*) mine; has agents-pr && cat "$FAKE/agents-pr" || echo ;;
-  "pr create "*"--head bot-flow-agents "*) mine; echo https://github.com/org/app/pull/2 | tee "$FAKE/agents-pr"; log "agents-pr" ;;
-  "api -X POST repos/org/app/git/refs -f ref=refs/heads/bot-flow-mirror -f sha=abc --silent") touch "$FAKE/branch"; log "branch" ;;
-  "secret set FORK_SYNC_TOKEN --repo org/app") mine; cat >"$FAKE/saved-project"; log "secret-project" ;;
-  "secret set UPSTREAM_PR_TOKEN --repo bob/app") agent; cat >"$FAKE/saved-fork"; log "secret-fork" ;;
-  "api repos/org/app/collaborators/bob/permission --jq .role_name") mine; cat "$FAKE/role" ;;
-  "api -X PUT repos/org/app/collaborators/bob -f permission=triage --silent") mine; touch "$FAKE/invited"; log "triage" ;;
-  "api user/repository_invitations?per_page=100 "*) agent; has invited && echo 7 || echo ;;
+  # the branch and the pull request of the AGENTS.md section, made with the
+  # login of the user
+  "api repos/org/app/git/ref/heads/bot-flow-agents --silent")
+    mine; has agents-branch || no "Not Found" 404 ;;
+  "api -X POST repos/org/app/git/refs \
+-f ref=refs/heads/bot-flow-agents -f sha=abc --silent")
+    mine; touch "$FAKE/agents-branch"; log "branch" ;;
+  "pr list "*"--head bot-flow-agents "*)
+    mine; has agents-pr && cat "$FAKE/agents-pr" || echo ;;
+  "pr create "*"--head bot-flow-agents "*)
+    mine; echo https://github.com/org/app/pull/2 | tee "$FAKE/agents-pr"
+    log "agents-pr" ;;
+  "api -X POST repos/org/app/git/refs \
+-f ref=refs/heads/bot-flow-mirror -f sha=abc --silent")
+    touch "$FAKE/branch"; log "branch" ;;
+  "secret set FORK_SYNC_TOKEN --repo org/app")
+    mine; cat >"$FAKE/saved-project"; log "secret-project" ;;
+  "secret set UPSTREAM_PR_TOKEN --repo bob/app")
+    agent; cat >"$FAKE/saved-fork"; log "secret-fork" ;;
+  "api repos/org/app/collaborators/bob/permission --jq .role_name")
+    mine; cat "$FAKE/role" ;;
+  "api -X PUT repos/org/app/collaborators/bob -f permission=triage --silent")
+    mine; touch "$FAKE/invited"; log "triage" ;;
+  "api user/repository_invitations?per_page=100 "*)
+    agent; has invited && echo 7 || echo ;;
   "api -X PATCH user/repository_invitations/7 --silent") agent; log "accept" ;;
-  "api -X PATCH repos/org/app -F allow_forking=true --silent") mine; has no-forking && no "Forbidden" 403 || log "allow" ;;
-  "api repos/bob/app --jq "*) agent; has fork && cat "$FAKE/fork" || no "Not Found" 404 ;;
-  "api -X POST repos/org/app/forks -F default_branch_only=true --silent") agent; echo "bob/app org/app" >"$FAKE/fork"; log "fork" ;;
-  "api repos/bob/app/git/ref/heads/main --silent") agent; has slow && no "Not Found" 404 || true ;;
-  "api -X PUT repos/bob/app/actions/permissions -F enabled=true "*) agent; log "actions" ;;
-  "api -X PATCH repos/bob/app/git/refs/heads/main -f sha=abc -F force=false --silent") agent; has diverged && no "not a fast forward" 422 || true ;;
-  "api repos/bob/app/git/matching-refs/heads/dev "*) agent; has dev && cat "$FAKE/dev" || true ;;
-  "api repos/bob/app/git/commits/"*) agent; has tree && cat "$FAKE/tree" || echo old-tree ;;
-  # the old text of a file of the fork, read with the token of the agent; the ref is kept in fork-reads
+  "api -X PATCH repos/org/app -F allow_forking=true --silent")
+    mine; has no-forking && no "Forbidden" 403 || log "allow" ;;
+  "api repos/bob/app --jq "*)
+    agent; has fork && cat "$FAKE/fork" || no "Not Found" 404 ;;
+  "api -X POST repos/org/app/forks -F default_branch_only=true --silent")
+    agent; echo "bob/app org/app" >"$FAKE/fork"; log "fork" ;;
+  "api repos/bob/app/git/ref/heads/main --silent")
+    agent; has slow && no "Not Found" 404 || true ;;
+  "workflow run bot-flow-deliver.yml --ref dev -R bob/app")
+    agent; has dispatch-fail && no "could not create workflow dispatch" 422
+    echo "dispatch-ref dev" >"$FAKE/dispatch"; log "dispatch" ;;
+  "api -X PUT repos/bob/app/actions/permissions -F enabled=true "*)
+    agent; log "actions" ;;
+  "api -X PATCH repos/bob/app/git/refs/heads/main -f sha=abc \
+-F force=false --silent")
+    agent; has diverged && no "not a fast forward" 422 || true ;;
+  "api repos/bob/app/git/matching-refs/heads/dev "*)
+    agent; has dev && cat "$FAKE/dev" || true ;;
+  "api repos/bob/app/git/commits/"*)
+    agent; has tree && cat "$FAKE/tree" || echo old-tree ;;
+  # the old text of a file of the fork, read with the token of the agent;
+  # the ref is kept in fork-reads
   "api repos/bob/app/contents/"*) agent
     p=${2#repos/bob/app/contents/}; r=${p##*ref=}; p=${p%%\?*}
     echo "$p ref=$r" >>"$FAKE/fork-reads"
@@ -164,19 +277,48 @@ case $all in
     has "fork-${p//\//_}" || no "Not Found" 404
     cat "$FAKE/fork-${p//\//_}" ;;
   "api -X POST repos/bob/app/git/trees "*) agent
-    [ "$(grep -o 'content' <<<"$all" | wc -l)" = 1 ] || no "Must supply either tree.sha or tree.content" 422
-    # the written content of each file is kept in tree-PATH (slashes become underscores)
+    [ "$(grep -o 'content' <<<"$all" | wc -l)" = 1 ] ||
+      no "Must supply either tree.sha or tree.content" 422
+    # the written content of each file is kept in tree-PATH (slashes become
+    # underscores)
     tp='' tc=''
-    for a in "$@"; do case $a in 'tree[][path]='*) tp=${a#*=} ;; 'tree[][content]=@'*) tc=${a#*=@} ;; esac; done
+    for a in "$@"; do
+      case $a in
+        'tree[][path]='*) tp=${a#*=} ;;
+        'tree[][content]=@'*) tc=${a#*=@} ;;
+      esac
+    done
     [ -z "$tp" ] || [ -z "$tc" ] || cp "$tc" "$FAKE/tree-${tp//\//_}"
     echo new-tree ;;
-  "api -X POST repos/bob/app/git/commits "*) agent; echo new-tree >"$FAKE/tree"; grep -o 'parents\[\]=[^ ]*' <<<"$all" >>"$FAKE/log"; echo new-commit ;;
-  "api -X POST repos/bob/app/git/refs -f ref=refs/heads/dev -f sha="*) agent; a=${8#sha=}; echo "$a" >"$FAKE/dev"; log "dev=$a" ;;
-  "api -X PATCH repos/bob/app/git/refs/heads/dev -f sha="*" -F force=false --silent") agent; a=${6#sha=}; echo "$a" >"$FAKE/dev"; log "dev=$a" ;;
+  "api -X POST repos/bob/app/git/commits "*) agent
+    echo new-tree >"$FAKE/tree"
+    grep -o 'parents\[\]=[^ ]*' <<<"$all" >>"$FAKE/log"
+    echo new-commit ;;
+  "api -X POST repos/bob/app/git/refs -f ref=refs/heads/deliver/dev \
+-f sha="*)
+    agent; has deliver-dev && no "Reference already exists" 422
+    a=${8#sha=}; echo "$a" >"$FAKE/deliver-dev"; log "deliver=$a" ;;
+  "api -X PATCH repos/bob/app/git/refs/heads/deliver/dev -f sha="*" \
+-F force=false --silent")
+    agent; has deliver-diverged && no "Update is not a fast forward" 422
+    a=${6#sha=}; echo "$a" >"$FAKE/deliver-dev"; log "deliver=$a" ;;
+  "api -X POST repos/bob/app/git/refs -f ref=refs/heads/dev -f sha="*) agent
+    a=${8#sha=}; echo "$a" >"$FAKE/dev"; log "dev=$a" ;;
+  "api -X PATCH repos/bob/app/git/refs/heads/dev -f sha="*" \
+-F force=false --silent")
+    agent; a=${6#sha=}; echo "$a" >"$FAKE/dev"; log "dev=$a" ;;
   "api repos/org/app/pulls?"*) pulls_api "$@" ;;
   "api -X POST repos/org/app/pulls "*) agent
-    for a in "$@"; do case $a in title=*) printf %s "${a#title=}" >"$FAKE/pr-title" ;; body=*) printf %s "${a#body=}" >"$FAKE/pr-body" ;; esac; done
-    echo https://github.com/org/app/pull/1 >"$FAKE/pr"; has race && no "already exists" 422; cat "$FAKE/pr"; log "pr" ;;
+    for a in "$@"; do
+      case $a in
+        title=*) printf %s "${a#title=}" >"$FAKE/pr-title" ;;
+        body=*) printf %s "${a#body=}" >"$FAKE/pr-body" ;;
+        head=*) printf %s "${a#head=}" >"$FAKE/pr-head" ;;
+      esac
+    done
+    echo https://github.com/org/app/pull/1 >"$FAKE/pr"
+    has race && no "already exists" 422
+    cat "$FAKE/pr"; log "pr" ;;
   "pr list "*) has pr && cat "$FAKE/pr" || echo ;;
   "pr create "*) echo https://github.com/org/app/pull/1 | tee "$FAKE/pr"; log "pr" ;;
   *) echo "fake gh: no answer for: $all" >&2; exit 99 ;;

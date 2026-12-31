@@ -2,12 +2,14 @@
 
 How each part works. To start, read the [README](../README.md).
 
+The agent works in a fork. A workflow runs your checks and opens a draft pull request in your project. You mark it ready and squash it. Then the fork follows your project. Optionally, each version tag is published in a public mirror.
+
 ## The cycle
 
 ```mermaid
 flowchart LR
   accTitle: The three places of bot-flow
-  accDescr: The agent works in a fork, in its own account, and pushes at any time. When the work is checked, the agent runs gh bot-flow ready, which opens one pull request in your project, in your organization, where you review and accept it. The fork is then updated. Optionally, each version tag is published in a public project in your account.
+  accDescr: The agent works in a fork, in its own account, and pushes to dev when the work is checked. A workflow in the fork runs your checks and opens one draft pull request in your project, in your organization, where you mark it ready and accept it. The fork is then updated. Optionally, each version tag is published in a public project in your account.
   subgraph agent["Agent's account"]
     fork["`🤖
 **Fork**
@@ -26,7 +28,7 @@ and accept`"]
 everyone sees
 your releases`"]
   end
-  fork -- gh bot-flow ready --> project
+  fork -- push to dev: draft pull request --> project
   project -. update .-> fork
   project -- version tag --> public
 
@@ -41,108 +43,63 @@ your releases`"]
   linkStyle 2 stroke:#1a7f37,stroke-width:2px
 ```
 
-The agent works on `dev` in its fork, at any time. A push opens no pull request, so nothing reaches you:
+Unfinished or unchecked work stays in the agent's clone, or on a branch that is not delivered.
+
+## Delivery
+
+The agent pushes checked work to a branch of the list in `bot-flow-deliver.yml`. The default list is `dev`, `hotfix/`, `fix/`, `feat/` and `perf/`. Any other branch: `gh bot-flow deliver BRANCH` starts the same workflow.
 
 ```bash
 git commit -am "Fix the login page"
 git push origin dev
 ```
 
-When another agent or person, who did not write the work, has read the last commit and found nothing to fix, the agent hands it over:
+The workflow runs in the fork:
 
-```bash
-gh bot-flow ready $(git rev-parse HEAD)
-```
+| Job | What it does |
+|---|---|
+| `ask` | `gh bot-flow deliver BRANCH --commit SHA --dry-run` changes nothing. Without work to deliver, the other jobs do not run |
+| `check` | runs the project's `check.yml` in the fork |
+| `deliver` | when the checks pass, moves the head to `deliver/BRANCH` and opens the pull request |
 
-Your project gets one pull request, and it is ready:
+The pull request is a draft, from `deliver/BRANCH` into the main branch of your project. A pull request that waits takes the new work and becomes a draft again. On a plan of GitHub without drafts, it opens ready. Nobody is asked for a review: you mark it ready and squash it.
 
 | | |
 |---|---|
 | Title | the last commit, with `(+K more)` when there are others |
 | Text | one line for each commit, without the merges |
-| Reviewer | whoever merged the last pull request |
 
-The agent runs `ready` signed in as itself, with the extension in its own `gh`: `gh extension install rolfsimoes/gh-bot-flow`. It asks no question.
+A later push replaces the title and the text only when the command wrote them.
 
-### What `ready` checks
-
-`ready` goes through these steps, in this order. When it has to stop, it says why and changes nothing more:
-
-1. The commit is in the fork, and the fork is a fork of your project. No other run of `ready` goes on for the fork: one run at a time.
-2. The commit lacks nothing of the main branch, and has something that the main branch lacks.
-3. When a pull request of the agent waits for you, it takes the new commit.
-4. The commit is on the branch `bot-flow-pr` of the fork, and the pull request is open, as a draft when the plan of GitHub has drafts. A commit that someone pushed to that branch, and that the new commit lacks, stops it: nothing leaves the branch.
-5. The checks of the commit end, and all pass. Then it waits `seconds_for_late_checks` more, for a check that starts late. A project with no checks says so in its settings file. It also waits, within `minutes_for_checks`, for each check that ran on the last pull request you accepted; one that does not come gives a note.
-6. Nothing changed meanwhile: the pull request has no conflict.
-7. The pull request becomes ready, and the reviewer is asked.
-
-A draft is a pull request that is not ready for you. It stays a draft while a check fails or does not end, and you can leave it for later. Run the same command again: it goes on from where it stopped, with no second pull request and no second comment.
-
-There is no waiting time. One pull request waits for you, and it gathers the work: each new `ready` makes it a draft, puts the new commit on it, waits for the checks and makes it ready again. You are asked for the review once.
-
-### A hotfix
-
-An urgent fix of published work, that loses data, exposes a secret or gives a wrong result, goes in a pull request of its own, beside the one that waits. The agent starts a branch `hotfix/NAME` of the fork from the main branch of your project, with only the fix, pushes it, and runs:
+An urgent fix (data loss, a secret, a wrong result) goes in its own pull request. The agent starts `hotfix/NAME` from the main branch of your project, with only the fix. After you accept it, the agent takes `main` into `dev`:
 
 ```bash
-gh bot-flow ready hotfix/NAME
+git pull --no-rebase https://github.com/my-org/my-app.git main
 ```
 
-`ready` copies the agent's branch to `bot-flow-hotfix/NAME`, a branch that only `ready` moves, and the pull request comes from that copy, through the same steps. A later push to `hotfix/NAME` does not reach the pull request until the agent runs `ready hotfix/NAME` again. After you accept it, `sync-fork` moves `main` of the fork, and deletes `bot-flow-hotfix/NAME` and `hotfix/NAME` when each is still at the commit you accepted; a branch with newer commits stays, with a warning in its log. The pull request that waits does not have the fix yet: the next `ready` of the agent asks for the main branch by a merge, and then it has the fix.
+## Return
 
-You merge it. Squash is the usual choice: one pull request, one commit. Then the fork is updated by `sync-fork`:
+After a merge (squash, merge or rebase), `sync-fork.yml` in your project runs `gh bot-flow follow` and `gh bot-flow clean`:
 
 - `main` of the fork follows `main` of your project.
-- `dev` keeps only the work that is not accepted yet, on top of `main`. When `dev` has no commits of its own, it follows `main`.
+- A work branch `NAME` with an accepted delivery is rebased onto `main` and keeps only the commits not accepted. No pull request opens.
+- With nothing left, a branch on the `keep` list stays, equal to `main`. Any other branch is deleted. The list is the input `keep` of the `sync-fork` action, default `dev`. To change it, add a line such as `keep: dev main-work` under `with:` in your `sync-fork.yml`.
+- `deliver/NAME` is deleted when it is still at the accepted head.
+- A branch whose delivery was not accepted stays, except that a branch on the `keep` list with no commits of its own follows `main`.
 
-`dev` is updated by force in two cases, both in `sync-fork`, and only when it is still at the commit that the job read. After the merge, when `dev` is at the accepted commit, it starts again from `main`. When `dev` holds accepted commits and newer ones, only the newer ones are put on top of `main`. The old commits stay in the pull request where they were accepted, also if you reverted it later. With a conflict, `dev` stays as it is, and the log shows the command that fixes it in the clone.
+The return pushes the rebased branch with a mark, the ref `refs/bot-flow-return/NAME`, in one atomic push. The mark is not a branch. It makes `ask` see that the push delivers nothing, so no run starts in the fork until the agent pushes new work.
 
-In both cases the agent takes the new `dev` before it goes on, with `git pull --rebase`. It never pushes an old `dev` by force: that brings the accepted commits back. The branch `bot-flow-pr` is only moved by `ready`, and it stops when someone pushed a commit there that `dev` lacks.
-
-## The settings
-
-The limits are in the file `.github/bot-flow.toml` of your project. The file is optional. These are the keys, with their defaults:
-
-```toml
-minutes_for_checks = 20
-needs_checks = true
-seconds_for_late_checks = 60
-```
-
-- A key left out keeps its default. A number is whole and not negative. `0` means no limit, and for `seconds_for_late_checks` no wait. `needs_checks` is `true` or `false`.
-- The file counts only from the main branch, so a pull request cannot change a limit for itself.
-- A line that is wrong stops the command, and the message names the line.
-- The mirror leaves the file out.
-
-## The files
-
-Each workflow is a short file in `.github/workflows/`:
-
-| File | Runs in | What it does |
-|---|---|---|
-| `sync-fork.yml` | your project | updates the fork |
-| `mirror.yml` | your project | publishes a release |
-| `check.yml` | your project | runs your checks before a release |
-
-`init` adds the first one. `mirror` adds the other two.
-
-`init` also writes a section in `AGENTS.md`, the notes that the agent reads. The section sits between the lines `<!-- bot-flow -->` and `<!-- /bot-flow -->`. The command changes only what is between them; the rest of the file is the project's. When `init` writes the section, it also creates `AGENTS.md` or `CLAUDE.md` if the project has none, and adds a link to `AGENTS.md` in an `llms.txt` without one. A `CLAUDE.md` with other text is not changed; the command says what to add.
-
-## The tokens
-
-| Secret | Saved in | Belongs to |
-|---|---|---|
-| `FORK_SYNC_TOKEN` | your project | the agent's account |
-| `MIRROR_TOKEN` | your project | you |
-
-A token expires. To replace it, run the command again:
+The agent takes the rebased branch before it goes on, usually with `git pull --rebase`. The log prints the exact command:
 
 ```bash
-gh bot-flow init my-org/my-app --new-token
-gh bot-flow mirror my-org/my-app --new-token
+git fetch origin && git rebase --onto origin/BRANCH OLD BRANCH
 ```
 
+Never push an old branch by force: it brings the accepted commits back. When the commits left need no change, a push starts no run: run `gh bot-flow deliver NAME`. A run started by hand (this command or *Run workflow*) goes past the mark and delivers them. A push does not. When the rebase cannot run, the branch stays and the log shows the commands that fix it in the clone.
+
 ## The mirror
+
+Optional. A version tag publishes one new commit in a public repository. Your private history stays private.
 
 ```mermaid
 flowchart LR
@@ -169,74 +126,46 @@ in the public repository`"]
   class stop gray
 ```
 
-Each release is one new commit. Your private history stays private:
-
-| `my-org/my-app`, private | `my-name/my-app`, public |
-|---|---|
-| 40 commits, then the tag `v1.0.0` | 1 commit, `v1.0.0` |
-| 25 commits, then the tag `v1.1.0` | 1 commit, `v1.1.0` |
-
-The release notes are the titles of your commits since the last tag. They are public, so write them
-for your readers. You can edit the notes before you publish.
+The release notes are the titles of your commits since the last tag. They are public. You can edit them before you publish.
 
 These files are never published:
 
 - `AGENTS.md`, `CLAUDE.md` and `llms.txt`, in any folder
-- `mirror.yml`, `sync-fork.yml`, `upstream-pr.yml` and `prumo.yml`
-- `.github/dependabot.yml`, `.github/bot-flow.toml` and the folder `.prumo/`
+- `mirror.yml`, `sync-fork.yml`, `upstream-pr.yml`, `bot-flow-deliver.yml` and `prumo.yml`
+- `.github/dependabot.yml`, `.github/bot-flow.toml` (the settings file of 0.27.0) and the folder `.prumo/`
 
 A tag must follow these rules:
 
 - It has three numbers: `v1.2.0`, not `v1.2`.
-- It is on the main branch.
-- It is not lower than an earlier one.
+- It is on the main branch and not lower than an earlier one.
 - Push one tag at a time. GitHub ignores a push of more than three.
 
-### Before a tag
-
-The agent runs `release` before it asks you for a tag:
-
-```bash
-gh bot-flow release v1.2.0
-```
-
-The command changes nothing on GitHub. It refuses when the project's `mirror.yml` calls another version of bot-flow than the installed extension, and says which one to update. It checks the tag as the mirror does. Then it makes the folder `my-app-v1.2.0` with the files that will be public. There the agent runs the checks of `check.yml` with the tag. When all of them pass, it gives you the line that the command printed:
+Before it asks for a tag, the agent runs `gh bot-flow release v1.2.0`. It changes nothing on GitHub. It refuses when `mirror.yml` calls another version of bot-flow than the extension. It makes the folder `my-app-v1.2.0` with the public files, where the agent runs the checks with the tag. Then it prints the tag line:
 
 ```bash
 git switch main && git pull --ff-only && git tag v1.2.0 && git push origin v1.2.0
 ```
 
-A release is made when you ask for it: the command does not judge the date.
-
-## Contributions
+### Contributions
 
 Someone opens the pull request 12 in the public repository:
 
 | Step | Who | What |
 |---|---|---|
 | 1 | you | `gh bot-flow import 12 -R my-org/my-app` |
-| 2 | the command | opens a pull request in your project, from the branch `contribution-12` |
+| 2 | the command | opens a pull request in your project, from `contribution-12` |
 | 3 | you | review it and accept it there |
-| 4 | you | push the next version tag, and publish the draft |
+| 4 | you | push the next tag, and publish the draft |
 | 5 | the mirror | marks the pull request 12 as *Merged* |
 
-- The number can also be `'#12'`, in quotes, or the link of the pull request.
-- Give the private repository with `-R`, or run it in its clone. In a clone of the public one, it asks for the private one.
-- Leave the public pull request open until then.
-- If the author pushes more commits, run `import` again. It adds only what is new.
-- Only what you brought is published. A later push stays out until you bring it.
-- The author's commits stay in the public history.
+- Leave the public pull request open until step 5. If the author pushes more, run `import` again.
+- Only what you brought is published. Read it first: its code runs in your checks. `import` refuses a change to `.github/`, because a workflow could read your secrets.
 
-Read the change before you bring it: its code runs in your checks, inside the private project. `import`
-refuses a pull request that changes files in `.github/`, because a workflow could read your secrets.
+### Your checks
 
-**From a version before 0.22.0?** Replace `mirror.yml` with the
-[new one](../templates/workflows/mirror.yml), once. It has two more lines: the permission to read pull
-requests, and the token that uses it. Without them the release works, but the pull request stays open.
+`check.yml` runs on `workflow_call`, with the string inputs `tree` and `tag`. Start from [templates/check.yml](../templates/check.yml).
 
-## Your checks
-
-Put your own checks in the last step of `check.yml`:
+The last step of `check.yml` holds your checks. The second line stops a release whose tag does not match the version:
 
 ```yaml
       - name: Check
@@ -247,9 +176,7 @@ Put your own checks in the last step of `check.yml`:
           test -z "$TAG" || test "$TAG" = "v$(cat VERSION)"
 ```
 
-The second line stops a release whose tag does not match the version of the project.
-
-To publish a package, start its workflow when you publish the release, and not on the tag:
+To publish a package, start its workflow on the published release, not on the tag:
 
 ```yaml
 on:
@@ -257,15 +184,45 @@ on:
     types: [published]
 ```
 
-## Updates
+## Setup
 
-The workflow files call bot-flow by version:
+`init` opens the first pull request from `deliver/dev`, which it moves to the head of `dev`, never forced. After its merge, the return resets `dev`. When a pull request from `deliver/dev` already waits and `dev` moved on, `init` starts the delivery workflow for `dev` instead: the checks run first. See [setup](setup.md).
 
-```yaml
-uses: rolfsimoes/gh-bot-flow/sync-fork@v0.27.0
+| File | Runs in | What it does |
+|---|---|---|
+| `sync-fork.yml` | your project | updates the fork after a merge |
+| `bot-flow-deliver.yml` | the fork | runs your checks and opens the pull request |
+| `mirror.yml` | your project | publishes a release |
+| `check.yml` | your project and the fork | your checks |
+| `prumo.yml` | your project | prumo's checks, written by `python3 -m prumo init`; a project with prumo has a `.prumo.toml` |
+| `.github/dependabot.yml` | your project | keeps the action tags up to date |
+
+`init` adds the first two, `mirror` adds `mirror.yml`, and each adds `check.yml` when there is none.
+
+`init` writes a section in `AGENTS.md` between `<!-- bot-flow -->` and `<!-- /bot-flow -->`, and changes only what is between them. It creates `AGENTS.md` when missing, and `CLAUDE.md` with `@AGENTS.md`. It adds an `AGENTS.md` link to an `llms.txt` without one, and prints a note when a `CLAUDE.md` has other text.
+
+| Secret | Saved in | Belongs to |
+|---|---|---|
+| `FORK_SYNC_TOKEN` | your project | the agent's account |
+| `UPSTREAM_PR_TOKEN` | the fork | the agent's account |
+| `MIRROR_TOKEN` | your project | you |
+
+The agent's token has the scopes `repo` and `workflow`. `MIRROR_TOKEN` is fine-grained, with access to the mirror only. A token expires: run the command again with `--new-token`.
+
+```bash
+gh bot-flow init my-org/my-app --new-token
+gh bot-flow mirror my-org/my-app --new-token
 ```
 
-Dependabot opens one pull request for all the action updates, and keeps at most one such pull request open. Add `.github/dependabot.yml`:
+## Updates
+
+The workflow files call bot-flow by version, and Dependabot moves the tag:
+
+```yaml
+uses: rolfsimoes/gh-bot-flow/sync-fork@v0.28.0
+```
+
+In `.github/dependabot.yml`:
 
 ```yaml
 version: 2
@@ -283,24 +240,24 @@ updates:
         patterns: ["*"]
 ```
 
-The cooldown makes Dependabot wait 3 days after a release of an action, except for the actions of `rolfsimoes`, whose tags move at once.
+A release that changes the files the workflows hold (like 0.23.0 and 0.28.0) also needs one pull request that copies them. A Dependabot bump to 0.28.0 before it fails its checks.
 
-Dependabot moves only the tag. A release that changes the files the workflows hold, like 0.23.0 and 0.27.0, also needs one pull request that copies the changed files. A release that changes only the tag needs nothing more.
+To move to 0.28.0 from any version since 0.23.0, in one pull request per project:
 
-To move to 0.27.0, the agent makes one pull request, with `gh bot-flow ready`. It:
+1. Accept or close any open pull request of the agent from `dev`, `bot-flow-pr` or `bot-flow-hotfix/NAME`. `deliver` does not look at those and would open a second pull request.
+2. The update holds:
+   - the new tag in the callers,
+   - [`bot-flow-deliver.yml`](../templates/workflows/bot-flow-deliver.yml), added,
+   - `.github/workflows/upstream-pr.yml` and `.github/bot-flow.toml`, removed when present,
+   - the new section of `AGENTS.md`, a copy of [`agents-section.md`](../templates/agents-section.md),
+   - for a project without `.prumo.toml`, `python3 -m prumo init`, because its old `prumo.yml` called an action that is gone.
+3. The fork needs the secret `UPSTREAM_PR_TOKEN` and its workflows on. A fork set up before 0.27.0 usually has both; one set up by 0.27.0 has neither.
+   - When it lacks them, put the update on `dev` and run `gh bot-flow init my-org/my-app --new-token`, as yourself. It adds the callers and the `AGENTS.md` files, opens the pull request from `deliver/dev`, saves the token and turns on Actions in the fork. It does not remove files or run `prumo init`.
+   - Otherwise the agent pushes the update to `dev`, and `deliver` opens the pull request.
 
-- takes the new tag in the callers,
-- removes `.github/workflows/upstream-pr.yml`,
-- takes the new section of `AGENTS.md`, a copy of [`agents-section.md`](../templates/agents-section.md),
-- takes the new [`dependabot.yml`](../templates/dependabot.yml).
-
-The project takes 0.27.0 before its agent uses `ready` and `release`. After that, the secret `UPSTREAM_PR_TOKEN` of the fork can be deleted. With the old `upstream-pr.yml` still there, nothing breaks: its job only prints a line that says to use `gh bot-flow ready`.
-
-A project that joined before 0.24.0 has no section in `AGENTS.md` yet. To add it, run `gh bot-flow init my-org/my-app` again, as yourself. It asks for no token. It shows which files it will change, asks, and opens one pull request, from the branch `bot-flow-agents`. The next time the text of the section changes, run it again.
+When the text of the section changes, run `gh bot-flow init my-org/my-app` again, as yourself. It asks for no token and opens one pull request, from `bot-flow-agents`.
 
 ## When something fails
-
-Start here:
 
 ```bash
 gh bot-flow check my-org/my-app
@@ -311,34 +268,28 @@ gh bot-flow check my-org/my-app
 | `ok` | It works |
 | `FAIL` | A problem, with what to do |
 | `note` | Good to know, for example a pull request that waits for you |
-| `?` | Your account cannot see it |
+| `?` | Your account cannot see it: run `check` with the other account too |
 
-The agent's account sees the fork, and yours sees the project. If there is a `?`, run `check` with the
-other account too. GitHub does not tell when a saved token expires, so `check` looks at the last time each
-part ran.
-
-In a script, `check` ends with 1 when there is a problem.
-
-Other cases:
+`check` cannot see secrets, so it looks at the last time each part ran. In a script, it ends with 1 on a problem.
 
 | What you see | What to do |
 |---|---|
-| A push to `dev` opens no pull request | This is the flow. The agent runs `gh bot-flow ready COMMIT` when the work is checked |
-| `ready`: `SHORT lacks N commits of main` | Take them, check the result again, and run `ready` for the new commit |
-| `ready`: `bot-flow-pr of ... has commits that ... lacks` | Someone pushed to the pull request. Take those commits into `dev` with the line it shows, or close the pull request when they are old versions of commits of `dev` |
-| `ready`: `a check did not pass` or `no check ran` | The pull request stays a draft. Fix the check and run `ready` again. A project with no checks sets `needs_checks = false` |
-| `ready`: `the checks still run after N minutes` | Run the same command again |
-| `release`: `my-org/my-app publishes with bot-flow vA, and this extension is vB` | Update the extension, or move the project to the version of the extension first, as the line says |
-| `.github/bot-flow.toml of my-org/my-app, line N` | A wrong line in the settings file. Fix it on the main branch |
+| A push opens no pull request | The branch may not be on the list: run `gh bot-flow deliver BRANCH`. Otherwise read the run in the fork: Actions off, `UPSTREAM_PR_TOKEN` missing or expired, or `check.yml` failed |
+| The run stops with a conflict | Take the new main into the branch and push again |
+| `#N comes from deliver/BRANCH and goes into X, not into MAIN` | Close that pull request, then push again |
+| The run stops at `deliver/BRANCH` | A commit there is missing in the new one, or a branch `deliver` exists. Take the commits into the branch, or delete `deliver` |
+| `release`: `publishes with bot-flow vA, and this extension is vB` | Update the extension or the project, as the line says |
+| `release`: `calls mirror-tree at more than one version` | Use one version in every `mirror-tree` line of `mirror.yml` |
 | The fork "has commits of its own" | Someone pushed to `main` of the fork. Move those commits to `dev` |
-| `check` says that `upstream-pr.yml` is no longer needed | Remove it in the next pull request |
-| Your checks do not run on the agent's pull requests | In a private project, go to *Settings > Actions > General* and allow workflows from fork pull requests |
+| `init`: `could not put deliver/dev ... at the head of dev` | Delete `deliver/dev` of the fork, then run `init` again |
+| `check`: `bot-flow-deliver.yml` or `check.yml` is missing | Run `gh bot-flow init my-org/my-app`, or add a `check.yml` |
+| Your checks do not run on the agent's pull requests | In a private project, allow workflows from fork pull requests in *Settings > Actions > General* |
 | The mirror fails after some months | The token expired: `gh bot-flow mirror my-org/my-app --new-token` |
-| `Sync the fork branch` says that `dev` holds accepted commits and was not changed | Run the command that its log shows, in the agent's clone |
+| `Sync the fork branch` says that a branch was not changed | Run the command that its log shows, in the agent's clone |
 
-**Did the project move from your account to the organization?** GitHub still leads the old address to it. `mirror` creates the public repository at that address. From then on, a clone with the old address pushes to the public repository. `git remote -v` shows the address of a clone. Before `mirror`, run this in each such clone, with the name of its remote: `git remote set-url origin https://github.com/my-org/my-app.git`.
+If the project moved to an organization, the old address still leads to it, and `mirror` creates the public repository there. From then on, a clone with the old address pushes to the public repository. Before `mirror`, in each clone: `git remote set-url origin https://github.com/my-org/my-app.git`.
 
-When a release fails, fix the problem in a pull request. Then delete the tag and create it again:
+When a release fails, fix it in a pull request, delete the tag and create it again:
 
 ```bash
 git push origin --delete v1.0.0
@@ -348,3 +299,27 @@ git pull
 git tag v1.0.0
 git push origin v1.0.0
 ```
+
+## Details
+
+Delivery:
+
+- `ask` ends with 0 when there is work to deliver and with 10 when not: the branch is gone, the push is no longer the head, the return wrote the head, or `main` has it all.
+- `deliver` moves `deliver/BRANCH` only from where the branch was read. It stops on a commit there that the new one lacks, on a branch named `deliver`, and on a conflict with `main`.
+
+Return:
+
+- When a person runs `follow` and `clean` without the variable `FORK_TOKEN`, the account in `gh` makes both kinds of calls, to the project and to the fork, so it must own the fork.
+- `follow` moves the main branch of the fork by default and never forces it.
+- Accepted heads are the heads of the merged pull requests from `deliver/K`. A branch `K` with an open pull request from `deliver/K`, or with its own commits and no accepted head, stays.
+- The rebase is the only step that needs git. It moves the branch only if it is still at the commit the job read.
+- `K` stays, with a warning that gives the fix, on a conflict, a merge commit in the new work, other files after the replay, or an update the fork refused. A failed read or fetch stops the command before any `K` changes.
+- A mark that cannot be deleted is only a warning.
+
+Mirror:
+
+- The release commit has the files of the tagged commit. Its author and committer is the mirror owner, with name and email from the public profile, which needs a public email. If the mirror branch moved meanwhile, the commit is made again on the new tip. A mirror tag with other files fails the job, and so does a wrong tag, before anything reaches the mirror.
+- The notes are the first-parent commit titles, without the `(#N)` and `(+N more)` marks. The first release gets "First release."
+- With `tag`, the checks fail unless the package version equals the tag without `v` (prumo R15).
+- A push made with `MIRROR_TOKEN` starts the workflows of the mirror.
+- Only pull requests that `import` brought in and that were merged since the previous tag count as merged, and only the commit that was brought is linked. `repo-token` needs `pull-requests: read`.

@@ -1,14 +1,17 @@
 name: Check
 
-# Runs the checks of this repository. The mirror calls it before each release, with the files that
-# will be public, and publishes only when it passes. It also runs on each pull request.
+# Runs the checks of this repository. The mirror calls it before each
+# release, with the files that will be public, and publishes only when it
+# passes. It also runs on each pull request.
 
 on:
   pull_request:
   workflow_call:
     inputs:
       tree:
-        description: Artifact that holds tree.tar, the public files; empty checks out the repository
+        description: >-
+          Artifact that holds tree.tar, the public files; empty checks
+          out the repository
         type: string
         required: false
         default: ''
@@ -42,7 +45,8 @@ jobs:
         if: ${{ inputs.tree != '' }}
         run: tar -xf "$RUNNER_TEMP/tree/tree.tar"
 
-      # Put your own checks here, for example the tests. A check that fails stops the release.
+      # Put your own checks here, for example the tests. A check that
+      # fails stops the release.
       - name: Check
         env:
           TAG: ${{ inputs.tag }}

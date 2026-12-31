@@ -1,18 +1,15 @@
 name: Mirror tree
-description: Builds the files of a release for the public mirror and uploads them.
+description: >-
+  Builds the files of a release for the public mirror and uploads them.
 
-# Builds the files of the tagged commit, without the left-out files, as one
-# file tree.tar that keeps the file modes, in the artifact mirror-tree, and the
-# list of dropped paths in the artifact mirror-meta. The tree is a git work tree
-# whose index lists the release files, with no commit, so the checks list files
-# with git as in a checkout. Outputs: `mirror` (true or false), `tree` (the git
-# tree of the release) and `previous` (the last earlier release tag).
-#
-# The script public-files.sh, in this folder, holds the list of what is left out of
-# the mirror commit: AGENTS.md, CLAUDE.md and llms.txt at any depth, the files
-# sync-fork.yml, upstream-pr.yml, mirror.yml and prumo.yml in .github/workflows,
-# .github/dependabot.yml, .github/bot-flow.toml, and the folder .prumo/ at the top.
-# They stay private.
+# Builds the files of the tagged commit without the files that stay
+# private: AGENTS.md, CLAUDE.md and llms.txt at any depth, the files
+# sync-fork.yml, upstream-pr.yml, mirror.yml, prumo.yml and
+# bot-flow-deliver.yml, .github/dependabot.yml, .github/bot-flow.toml and
+# the folder .prumo/. Uploads the rest as tree.tar in the artifact
+# mirror-tree, and the dropped paths in mirror-meta.
+# Outputs: `mirror` (true or false), `tree` (the git tree of the release)
+# and `previous` (the last earlier release tag).
 
 inputs:
   mirror-token:
@@ -65,37 +62,46 @@ runs:
           exit 0
         fi
         if ! git merge-base --is-ancestor "$SHA" "origin/$DEFAULT_BRANCH"; then
-          echo "::error::Tag $REF_NAME is not on the default branch $DEFAULT_BRANCH; not mirrored."
+          echo "::error::Tag $REF_NAME is not on the default branch" \
+            "$DEFAULT_BRANCH; not mirrored."
           exit 1
         fi
-        # The tag is vMAJOR.MINOR.PATCH, not lower than the highest earlier tag of that form.
+        # The tag is vMAJOR.MINOR.PATCH, not lower than the highest
+        # earlier tag of that form.
         num='(0|[1-9][0-9]*)'
         form="^v$num\\.$num\\.$num\$"
         if ! [[ $REF_NAME =~ $form ]]; then
-          echo "::error::Tag $REF_NAME is not of the form vMAJOR.MINOR.PATCH; not mirrored."
+          echo "::error::Tag $REF_NAME is not of the form" \
+            "vMAJOR.MINOR.PATCH; not mirrored."
           exit 1
         fi
-        previous=$(git tag --list 'v*' | grep -Ex "$form" | grep -Fxv "$REF_NAME" | sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1 || true)
+        by_version() { sort -t. -k1.2,1n -k2,2n -k3,3n; }
+        previous=$(git tag --list 'v*' | grep -Ex "$form" |
+          grep -Fxv "$REF_NAME" | by_version | tail -n 1 || true)
         if [ -n "$previous" ]; then
-          if [ "$(printf '%s\n%s\n' "$previous" "$REF_NAME" | sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1)" != "$REF_NAME" ]; then
-            echo "::error::Tag $REF_NAME is lower than the last release $previous; not mirrored."
+          last=$(printf '%s\n%s\n' "$previous" "$REF_NAME" |
+            by_version | tail -n 1)
+          if [ "$last" != "$REF_NAME" ]; then
+            echo "::error::Tag $REF_NAME is lower than the last release" \
+              "$previous; not mirrored."
             exit 1
           fi
         fi
         echo "previous=$previous" >>"$GITHUB_OUTPUT"
-        # The tree of the tagged commit, without the left-out files, and the files of it as a git
-        # work tree: the script public-files.sh makes both. It keeps the checkout untouched.
+        # The tree of the tagged commit, without the left-out files, and
+        # its files as a git work tree: public-files.sh makes both. The
+        # checkout stays untouched.
         files=$RUNNER_TEMP/mirror-files
         pack=$RUNNER_TEMP/mirror-tree
         meta=$RUNNER_TEMP/mirror-meta
         rm -rf "$files" "$pack" "$meta"
         mkdir -p "$pack" "$meta"
-        tree=$(bash "$GITHUB_ACTION_PATH/public-files.sh" "$SHA" "$meta/dropped" "$files")
+        tree=$(bash "$GITHUB_ACTION_PATH/public-files.sh" "$SHA" \
+          "$meta/dropped" "$files")
         # A tar keeps the file modes.
         tar -C "$files" -cf "$pack/tree.tar" .
         echo "tree=$tree" >>"$GITHUB_OUTPUT"
         echo "mirror=true" >>"$GITHUB_OUTPUT"
-
 
     - name: Upload the files of the release
       if: ${{ steps.tree.outputs.mirror == 'true' }}

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# gh bot-flow: sets up bot-flow in a GitHub repository. Works with bash 3.2 or newer and gh.
+# gh bot-flow: sets up bot-flow in a GitHub repository.
+# Works with bash 3.2 or newer and gh.
 set -euo pipefail
 unset CDPATH
 
@@ -12,10 +13,12 @@ usage() {
 Set up bot-flow in a GitHub repository.
 
 USAGE
-  gh bot-flow <command> [OWNER/REPO] [-y] [--new-token]
+  gh bot-flow <command> [OWNER/REPO] [-y] [--new-token] [--deliver "BRANCH..."]
   gh bot-flow import NUMBER [-R OWNER/REPO] [-y]
-  gh bot-flow ready COMMIT [-R OWNER/REPO]
-  gh bot-flow ready hotfix/NAME [-R OWNER/REPO]
+  gh bot-flow deliver BRANCH [--commit SHA [--to BASE]] [-R OWNER/REPO]
+  gh bot-flow follow [-R OWNER/REPO] [--sha SHA] [--main NAME] [--branch NAME]
+  gh bot-flow clean [-R OWNER/REPO] [--sha SHA] [--main NAME]
+                    [--keep "BRANCH..."]
   gh bot-flow release vX.Y.Z [FOLDER] [-R OWNER/REPO]
 
 COMMANDS
@@ -23,7 +26,13 @@ COMMANDS
   mirror   Publish the releases of a private repository in a public one
   import   Bring a pull request of the public repository into the private one
   check    Tell if all of it works, and what to do if not
-  ready    Hand a checked commit to the owner, as a pull request
+TEXT
+  printf '%s %s\n' \
+    '  deliver  Hand the checked work of a branch to the project,' \
+    'as a draft pull request'
+  cat <<'TEXT'
+  follow   Make the fork follow the project
+  clean    Clean the work branches of the fork after a pull request was accepted
   release  Show the public files of a version before its tag
 
 Without OWNER/REPO, the command uses the repository of the current folder.
@@ -34,11 +43,13 @@ mirror_usage() {
   cat <<'TEXT'
 Publish the releases of a private repository in a public one.
 
-Each version tag of the private repository becomes one commit in a public repository of the same
-name, in your account. The private history stays private.
+Each version tag of the private repository becomes one commit in a public
+repository of the same name, in your account. The private history stays
+private.
 
-The private repository must be in a GitHub organization, since the public one has the same name in
-your account. Creating an organization is free: https://github.com/account/organizations/new
+The private repository must be in a GitHub organization, since the public one
+has the same name in your account. Creating an organization is free:
+https://github.com/account/organizations/new
 
 USAGE
   gh bot-flow mirror [OWNER/REPO] [flags]
@@ -53,15 +64,18 @@ init_usage() {
   cat <<'TEXT'
 Let an agent work on a project, from its own GitHub account.
 
-The agent works in its own fork of the project, on the branch dev. A push there opens no pull request.
-When its work is checked, the agent runs gh bot-flow ready, and you get one pull request. The agent
-cannot write to your project.
+The agent works in its own fork of the project, on the branch dev, and cannot
+write to your project.
+Then a push of checked work to dev opens a draft pull request in your project,
+by a workflow of the fork. You mark it ready.
 
-It also adds a short section to the AGENTS.md of the project, so the agent knows this. Run it again
-later in a project that has the agent, and it opens a pull request with that section, with no token.
+It also adds a short section to the AGENTS.md of the project, so the agent
+knows this. Run it again later in a project that has the agent, and it opens a
+pull request with that section, with no token.
 
-The project must be in a GitHub organization, since in a personal repository every collaborator can
-write. Creating an organization is free: https://github.com/account/organizations/new
+The project must be in a GitHub organization, since in a personal repository
+every collaborator can write. Creating an organization is free:
+https://github.com/account/organizations/new
 
 Run it signed in as yourself. It asks for a token of the agent's account.
 
@@ -71,6 +85,10 @@ USAGE
 FLAGS
   -y, --yes     Do not ask before the changes
   --new-token   Replace the saved token
+  --deliver "BRANCH..."
+                The branches that deliver by themselves.
+                A name that ends with / is a prefix.
+                Default: dev hotfix/ fix/ feat/ perf/
 TEXT
 }
 
@@ -78,10 +96,12 @@ import_usage() {
   cat <<'TEXT'
 Bring a pull request of the public repository into the private one.
 
-It opens a pull request in your project, with the name of the author in the commit. You review it and
-accept it there. The next release marks the public one as merged.
+It opens a pull request in your project, with the name of the author in the
+commit. You review it and accept it there. The next release marks the public
+one as merged.
 
-A pull request that changes files in .github/ is refused: a workflow could read your secrets.
+A pull request that changes files in .github/ is refused: a workflow could read
+your secrets.
 
 USAGE
   gh bot-flow import NUMBER [-R OWNER/REPO] [flags]
@@ -89,7 +109,8 @@ USAGE
 NUMBER is that of the public pull request: 12, '#12' or its link.
 
 FLAGS
-  -R, --repo OWNER/REPO   The private repository; without it, that of the current folder
+  -R, --repo OWNER/REPO   The private repository; without it, that of the
+                          current folder
   -y, --yes               Do not ask before the changes
 TEXT
 }
@@ -98,10 +119,11 @@ check_usage() {
   cat <<'TEXT'
 Tell if bot-flow works in a project, and what to do if not.
 
-It only reads. It works signed in as yourself or as the agent, and each account sees a part. It ends
-with 1 when it finds a problem.
+It only reads. It works signed in as yourself or as the agent, and each account
+sees a part. It ends with 1 when it finds a problem.
 
-GitHub does not tell when a saved token expires. So check looks at the last time each part ran.
+GitHub does not tell when a saved token expires. So check looks at the last
+time each part ran.
 
 USAGE
   gh bot-flow check [OWNER/REPO]
@@ -123,85 +145,113 @@ confirm() {
   [ "$YES" = 0 ] || return 0
   [ -t 0 ] || die "this needs a yes: run it in a terminal, or with --yes."
   read -r -p "$1 [y/N] " answer
-  case $answer in y | Y | yes) ;; *) say "Nothing was changed."; exit 0 ;; esac
+  case $answer in
+    y | Y | yes) ;;
+    *) say "Nothing was changed."; exit 0 ;;
+  esac
 }
 
-# has_file PATH [REF]: the repository has the file. A failure other than 404 ends the command.
+# has_file PATH [REF]: the file exists. An error other than 404 ends.
 has_file() {
   local out
-  if out=$(gh api "repos/$REPO/contents/$1?ref=${2:-$DEFAULT}" --jq .sha 2>&1); then return 0; fi
+  if out=$(gh api "repos/$REPO/contents/$1?ref=${2:-$DEFAULT}" \
+    --jq .sha 2>&1); then
+    return 0
+  fi
   case $out in *"HTTP 404"*) return 1 ;; esac
   die "could not read $1 of $REPO." "$out"
 }
 
-# callable_check: check.yml of the repository accepts the call of the mirror.
+# callable_check: check.yml accepts the call of the mirror.
 callable_check() {
-  local text
-  text=$(gh api "repos/$REPO/contents/.github/workflows/check.yml?ref=$DEFAULT" \
-    -H 'Accept: application/vnd.github.raw') || die "could not read check.yml of $REPO."
-  grep -q workflow_call <<<"$text" && grep -Eq '^ +tree:' <<<"$text" && grep -Eq '^ +tag:' <<<"$text"
+  local text path=.github/workflows/check.yml
+  text=$(gh api "repos/$REPO/contents/$path?ref=$DEFAULT" \
+    -H 'Accept: application/vnd.github.raw') ||
+    die "could not read check.yml of $REPO."
+  grep -q workflow_call <<<"$text" &&
+    grep -Eq '^ +tree:' <<<"$text" &&
+    grep -Eq '^ +tag:' <<<"$text"
 }
 
-# put_file PATH FILE BRANCH: adds the file to the branch, or replaces it there.
+# put_file PATH FILE BRANCH: adds the file to the branch, or replaces it.
 put_file() {
   local sha args
-  args=(-f "message=Add $1" -f "branch=$3" -f "content=$(base64 <"$2" | tr -d '\n')")
+  args=(-f "message=Add $1" -f "branch=$3"
+    -f "content=$(base64 <"$2" | tr -d '\n')")
   if sha=$(gh api "repos/$REPO/contents/$1?ref=$3" --jq .sha 2>/dev/null); then
     args+=(-f "sha=$sha")
   fi
-  gh api -X PUT "repos/$REPO/contents/$1" "${args[@]}" --silent || die "could not add $1 to $REPO."
+  gh api -X PUT "repos/$REPO/contents/$1" "${args[@]}" --silent ||
+    die "could not add $1 to $REPO."
 }
 
-# make_branch BRANCH: makes the branch in the project from the default branch, unless it exists.
+# make_branch BRANCH: makes the branch from the default one, unless it exists.
 make_branch() {
   local base
   if ! gh api "repos/$REPO/git/ref/heads/$1" --silent 2>/dev/null; then
-    base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) || die "$REPO has no commits yet."
-    gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/heads/$1" -f "sha=$base" --silent ||
+    base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) ||
+      die "$REPO has no commits yet."
+    gh api -X POST "repos/$REPO/git/refs" -f "ref=refs/heads/$1" \
+      -f "sha=$base" --silent ||
       die "could not create the branch $1 in $REPO."
   fi
 }
 
-# old_branch BRANCH: true when the branch is what is left of an accepted pull request: it has no open
-# pull request, and its head is the head of a merged one. Sets HEAD to its head.
+# old_branch BRANCH: true when the branch is left from an accepted pull
+# request: it has no open one, and its head is the head of a merged one.
+# Sets HEAD to its head.
 old_branch() {
   local list
-  HEAD=$(gh api "repos/$REPO/git/ref/heads/$1" --jq .object.sha 2>/dev/null) || return 1
-  list=$(gh pr list --repo "$REPO" --head "$1" --state open --json url --jq '.[0].url // ""') ||
+  HEAD=$(gh api "repos/$REPO/git/ref/heads/$1" --jq .object.sha 2>/dev/null) ||
+    return 1
+  list=$(gh pr list --repo "$REPO" --head "$1" --state open --json url \
+    --jq '.[0].url // ""') ||
     die "could not read the pull requests of $REPO."
   [ -z "$list" ] || return 1
-  list=$(gh api "repos/$REPO/pulls?state=closed&head=${REPO%%/*}:$1&per_page=100" \
-    --jq '.[] | "\(.head.sha) \(.merged_at // "")"') || die "could not read the pull requests of $REPO."
+  list=$(gh api \
+    "repos/$REPO/pulls?state=closed&head=${REPO%%/*}:$1&per_page=100" \
+    --jq '.[] | "\(.head.sha) \(.merged_at // "")"') ||
+    die "could not read the pull requests of $REPO."
   grep -q "^$HEAD [^ ]" <<<"$list"
 }
 
-# drop_branch BRANCH: deletes an old branch. It looks again, since the question may have waited long, and
-# GitHub deletes the branch only when its head is still the one that was read: no push is lost.
+# drop_branch BRANCH: deletes an old branch. It looks again, and GitHub
+# deletes it only if its head is still the one read: no push is lost.
 drop_branch() {
   local id query
   # shellcheck disable=SC2016
-  query='mutation($id:ID!,$name:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){updateRefs(input:{repositoryId:$id,refUpdates:[{name:$name,beforeOid:$before,afterOid:$after}]}){clientMutationId}}'
-  old_branch "$1" || die "the branch $1 of $REPO changed just now." "Run this again."
+  query='mutation($id:ID!,$name:GitRefname!,$before:GitObjectID!,'\
+'$after:GitObjectID!){updateRefs(input:{repositoryId:$id,'\
+'refUpdates:[{name:$name,beforeOid:$before,afterOid:$after}]}'\
+'){clientMutationId}}'
+  old_branch "$1" ||
+    die "the branch $1 of $REPO changed just now." "Run this again."
   id=$(gh api "repos/$REPO" --jq .node_id) || die "could not read $REPO."
-  gh api graphql -f "query=$query" -f "id=$id" -f "name=refs/heads/$1" -f "before=$HEAD" \
+  gh api graphql -f "query=$query" -f "id=$id" -f "name=refs/heads/$1" \
+    -f "before=$HEAD" \
     -f after=0000000000000000000000000000000000000000 --silent 2>/dev/null ||
-    die "the branch $1 of $REPO changed just now, or GitHub refused to delete it." \
+    die "the branch $1 of $REPO changed just now, or GitHub refused to\
+ delete it." \
       "Look at https://github.com/$REPO/branches, then run this again."
 }
 
-# branch_pr BRANCH TITLE BODY: prints the open pull request of the branch, and opens one if none.
+# branch_pr BRANCH TITLE BODY: prints the open pull request of the branch.
+# Opens one if there is none.
 branch_pr() {
   local pr
-  pr=$(gh pr list --repo "$REPO" --head "$1" --state open --json url --jq '.[0].url // ""') || return 1
+  pr=$(gh pr list --repo "$REPO" --head "$1" --state open --json url \
+    --jq '.[0].url // ""') || return 1
   if [ -z "$pr" ]; then
-    pr=$(gh pr create --repo "$REPO" --head "$1" --base "$DEFAULT" --title "$2" --body "$3") || return 1
+    pr=$(gh pr create --repo "$REPO" --head "$1" --base "$DEFAULT" \
+      --title "$2" --body "$3") || return 1
   fi
   printf '%s\n' "$pr"
 }
 
-# The section of AGENTS.md. AG_FROM is fork (read as the agent, in FORK) or project (read as the user, in
-# REPO); AG_REF is the commit or branch to read, AG_NAME the repository named in messages. The new texts
-# are made in AGDIR.
+# The section of AGENTS.md.
+# AG_FROM: fork (read as the agent, in FORK) or project (read as the user,
+# in REPO). AG_REF: commit or branch to read. AG_NAME: name in messages.
+# The new texts are made in AGDIR.
 SECTION=$HERE/templates/agents-section.md
 AGDIR=''
 
@@ -210,22 +260,29 @@ agents_dir() {
   [ -n "$AGDIR" ] || { AGDIR=$(mktemp -d) && trap 'rm -rf "$AGDIR"' EXIT; }
 }
 
-# fetch_old PATH OUT: reads the file of the project or the fork into OUT. A 404 is no file: returns 1.
+# fetch_old PATH OUT: reads the file of the project or the fork into OUT.
+# A 404 is no file: returns 1.
 fetch_old() {
   local err raw='Accept: application/vnd.github.raw'
   if [ "$AG_FROM" = fork ]; then
-    err=$(as_agent api "repos/$FORK/contents/$1?ref=$AG_REF" -H "$raw" 2>&1 >"$2") && return 0
+    err=$(as_agent api "repos/$FORK/contents/$1?ref=$AG_REF" -H "$raw" \
+      2>&1 >"$2") && return 0
   else
-    err=$(gh api "repos/$REPO/contents/$1?ref=$AG_REF" -H "$raw" 2>&1 >"$2") && return 0
+    err=$(gh api "repos/$REPO/contents/$1?ref=$AG_REF" -H "$raw" \
+      2>&1 >"$2") && return 0
   fi
   rm -f "$2"
   case $err in *"HTTP 404"*) return 1 ;; esac
   die "could not read $1 of $AG_NAME." "$err"
 }
 
-# agents_text OLD NEW: writes in NEW the AGENTS.md with the section. OLD may not exist. Returns 0 when
-# the text changes, 1 when the section is in place, 2 when a start marker has no end of its own, 3 when
-# NEW could not be written. Callers test the result, which turns set -e off here: so each write is tested.
+# agents_text OLD NEW: writes in NEW the AGENTS.md with the section.
+# OLD may not exist. Returns:
+#   0 the text changes
+#   1 the section is in place
+#   2 a start marker has no end of its own
+#   3 NEW could not be written
+# The caller tests the result, which turns set -e off: test each write.
 agents_text() {
   local s e
   if [ ! -f "$1" ]; then
@@ -239,7 +296,10 @@ agents_text() {
      END { print a + 0, b + 0 }' "$1")"
   if [ "$s" = 0 ]; then
     {
-      cat "$1" && { [ -z "$(tail -c1 "$1")" ] || echo; } && { [ ! -s "$1" ] || echo; } && cat "$SECTION"
+      cat "$1" &&
+        { [ -z "$(tail -c1 "$1")" ] || echo; } &&
+        { [ ! -s "$1" ] || echo; } &&
+        cat "$SECTION"
     } >"$2" || return 3
     return 0
   fi
@@ -249,21 +309,26 @@ agents_text() {
   if cmp -s "$2" "$SECTION"; then return 1; fi
   # head of macOS refuses to print 0 lines.
   {
-    { [ "$s" = 1 ] || head -n "$((s - 1))" "$1"; } && cat "$SECTION" && tail -n +"$((e + 1))" "$1"
+    { [ "$s" = 1 ] || head -n "$((s - 1))" "$1"; } &&
+      cat "$SECTION" &&
+      tail -n +"$((e + 1))" "$1"
   } >"$2" || return 3
 }
 
-# agents_stop CODE: ends the command when agents_text could not make the text.
+# agents_stop CODE: ends the command when agents_text made no text.
 agents_stop() {
   case $1 in
-    2) die "AGENTS.md of $AG_NAME has a line <!-- bot-flow --> without its line <!-- /bot-flow -->." \
+    2) die "AGENTS.md of $AG_NAME has a line <!-- bot-flow --> without its\
+ line <!-- /bot-flow -->." \
       "Add the end line, or delete the start line, then run this again." ;;
     3) die "could not write the new AGENTS.md of $AG_NAME on this computer." ;;
   esac
 }
 
-# agents_read: reads the old files and makes the new ones. Sets AG_CHANGE (AGENTS.md changes), AG_CLAUDE and
-# AG_LLMS (CLAUDE.md and llms.txt are written) and AG_NOTE (CLAUDE.md must get the line by hand).
+# agents_read: reads the old files and makes the new ones. Sets:
+#   AG_CHANGE  AGENTS.md changes
+#   AG_CLAUDE, AG_LLMS  CLAUDE.md and llms.txt are written
+#   AG_NOTE    CLAUDE.md must get the line by hand
 agents_read() {
   local rc=0 old
   AG_CHANGE=0 AG_CLAUDE=0 AG_LLMS=0 AG_NOTE=0
@@ -275,18 +340,22 @@ agents_read() {
   AG_CHANGE=1
   old=$AGDIR/old-CLAUDE.md
   if fetch_old CLAUDE.md "$old"; then
-    # GitHub answers a symbolic link with the text of its target: then CLAUDE.md is AGENTS.md.
-    grep -Eq '^@AGENTS\.md[[:space:]]*$' "$old" || cmp -s "$old" "$AGDIR/old-AGENTS.md" || AG_NOTE=1
+    # A symbolic link is read as the text of its target: CLAUDE.md is AGENTS.md.
+    grep -Eq '^@AGENTS\.md[[:space:]]*$' "$old" ||
+      cmp -s "$old" "$AGDIR/old-AGENTS.md" || AG_NOTE=1
   else
     printf '@AGENTS.md\n' >"$AGDIR/new-CLAUDE.md"
     AG_CLAUDE=1
   fi
   old=$AGDIR/old-llms.txt
-  if fetch_old llms.txt "$old" && ! grep -Eq '\]\((\./)?AGENTS\.md[)#]' "$old"; then
+  if fetch_old llms.txt "$old" &&
+    ! grep -Eq '\]\((\./)?AGENTS\.md[)#]' "$old"; then
     {
       cat "$old"
       [ -z "$(tail -c1 "$old")" ] || echo
-      printf '\n## For agents\n\n- [AGENTS.md](AGENTS.md): how a change gets in, and the rules for agents\n'
+      printf '\n## For agents\n\n'
+      printf '%s %s\n' '- [AGENTS.md](AGENTS.md): how a change gets in,' \
+        'and the rules for agents'
     } >"$AGDIR/new-llms.txt"
     AG_LLMS=1
   fi
@@ -302,10 +371,11 @@ agents_files() {
 # agents_names: the same names, in one line.
 agents_names() { agents_files | tr '\n' ' ' | sed 's/ $//'; }
 
-# agents_note: CLAUDE.md of the project has no line that loads AGENTS.md.
+# agents_note: CLAUDE.md has no line that loads AGENTS.md.
 agents_note() {
   [ "$AG_NOTE" = 0 ] || {
-    say "      NOTE: CLAUDE.md of $AG_NAME does not load AGENTS.md. Add the line @AGENTS.md to it."
+    say "      NOTE: CLAUDE.md of $AG_NAME does not load AGENTS.md." \
+      "Add the line @AGENTS.md to it."
   }
 }
 
@@ -321,21 +391,25 @@ read_token() {
   [ -n "$TOKEN" ] || die "no token was given."
 }
 
-# check_token: the token is of this account and can write to the public repository. A ref with a sha
-# that does not exist is refused with 422, or 409 in an empty repository, only after GitHub accepts
-# the permission. So nothing is written.
+# check_token: the token is of this account and can write to the public
+# repository. A ref with a missing sha is refused with 422, or 409 in an
+# empty repository, only after GitHub accepts the permission. Nothing is
+# written.
 check_token() {
   local login out
-  login=$(GH_TOKEN=$TOKEN gh api user --jq .login 2>/dev/null) || die "GitHub refused the token."
+  login=$(GH_TOKEN=$TOKEN gh api user --jq .login 2>/dev/null) ||
+    die "GitHub refused the token."
   [ "$login" = "$ME" ] || die "the token is of $login, not of $ME."
-  out=$(GH_TOKEN=$TOKEN gh api -X POST "repos/$PUBLIC/git/refs" -f ref=refs/heads/bot-flow-check \
+  out=$(GH_TOKEN=$TOKEN gh api -X POST "repos/$PUBLIC/git/refs" \
+    -f ref=refs/heads/bot-flow-check \
     -f sha=0000000000000000000000000000000000000000 2>&1) || true
   case $out in
     *"HTTP 422"* | *"HTTP 409"*) ;;
     *"HTTP 403"* | *"HTTP 404"*)
       die "the token cannot write to $PUBLIC." \
         "Edit it at https://github.com/settings/personal-access-tokens" \
-        "Select the repository $PUBLIC, with Contents and Workflows: Read and write."
+        "Select the repository $PUBLIC, with Contents and Workflows:\
+ Read and write."
       ;;
     *) die "could not check the token." "$out" ;;
   esac
@@ -347,7 +421,8 @@ ask_token() {
   say
   say "  1. Open this link, signed in as $ME. The permissions are filled in."
   say "     https://github.com/settings/personal-access-tokens/new?name=bot-flow-mirror&description=Publishes+the+releases+of+${PUBLIC/\//%2F}&target_name=$ME&expires_in=365&contents=write&workflows=write"
-  say "  2. In 'Repository access', choose 'Only select repositories' and $PUBLIC."
+  say "  2. In 'Repository access', choose 'Only select repositories' and" \
+    "$PUBLIC."
   say "  3. Click 'Generate token', copy it and paste it here."
   say
   read_token
@@ -358,26 +433,86 @@ ask_token() {
   ok "the token is saved in $REPO, as the secret MIRROR_TOKEN"
 }
 
-# read_project COMMAND WHY [ARG...]: reads the arguments, then the project. Sets REPO, ME, DEFAULT,
-# PRIVATE, FORKING, ADMIN, YES and NEW_TOKEN. WHY tells why the project must be in an organization.
-# check only reads: it needs no administrator, and from a fork it goes to the project.
+# deliver_list WORDS: checks the branches of --deliver. Sets DELIVER to the
+# branches: line of the deliver caller. A word that ends with / is a prefix,
+# written as 'PREFIX/**'. It stops before any change.
+deliver_list() {
+  local word name out='' sep=''
+  local -a words
+  read -r -a words <<<"$1" || true
+  [ "${#words[@]}" -gt 0 ] || die "--deliver needs at least one branch." \
+    "For example: --deliver \"dev fix/\""
+  for word in "${words[@]}"; do
+    name=${word%/}
+    [[ $name =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ &&
+      $name != *..* && $name != *//* && $name != */ &&
+      $name != *.lock && $name != *. && $name != */.* ]] ||
+      die "$word is not a name of a branch." \
+        "A name has letters, digits, dots, dashes, underscores and slashes."
+    case $name in
+      deliver | deliver/*)
+        die "$word is a delivery branch." \
+          "Give the work branches, not deliver/NAME."
+        ;;
+    esac
+    if [ "$name" != "$word" ]; then
+      out="$out$sep'$name/**'"
+    else
+      out="$out$sep'$word'"
+    fi
+    sep=', '
+  done
+  DELIVER_SET=1 DELIVER="    branches: [$out]"
+}
+
+# deliver_caller: prints the path of the deliver caller to write: the
+# template, or a copy with the list of --deliver in its branches: line.
+deliver_caller() {
+  local src=$HERE/templates/workflows/bot-flow-deliver.yml
+  if [ "$DELIVER_SET" = 0 ]; then
+    printf '%s\n' "$src"
+    return 0
+  fi
+  agents_dir
+  awk -v line="$DELIVER" '/^    branches: / { print line; next } { print }' \
+    "$src" >"$AGDIR/bot-flow-deliver.yml" || return 1
+  printf '%s\n' "$AGDIR/bot-flow-deliver.yml"
+}
+
+# read_project COMMAND WHY [ARG...]: reads the arguments, then the project.
+# Sets REPO, ME, DEFAULT, PRIVATE, FORKING, ADMIN, YES and NEW_TOKEN.
+# WHY tells why the project must be in an organization.
+# check only reads: it needs no administrator, and from a fork it goes to
+# the project.
 read_project() {
   local command=$1 why=$2 info type fork
   shift 2
-  REPO='' YES=0 NEW_TOKEN=0
+  REPO='' YES=0 NEW_TOKEN=0 DELIVER_SET=0 DELIVER=''
   while [ $# -gt 0 ]; do
     case $1 in
       -y | --yes) YES=1 ;;
       --new-token) NEW_TOKEN=1 ;;
+      --deliver)
+        [ "$command" = init ] ||
+          die "unknown flag $1." "See: gh bot-flow $command --help"
+        [ $# -ge 2 ] || die "--deliver needs a list of branches." \
+          "For example: --deliver \"dev fix/\""
+        deliver_list "$2"
+        shift
+        ;;
       -h | --help) "${command}_usage"; exit 0 ;;
       -*) die "unknown flag $1." "See: gh bot-flow $command --help" ;;
-      *) [ -z "$REPO" ] || die "only one repository at a time."; REPO=$1 ;;
+      *)
+        [ -z "$REPO" ] || die "only one repository at a time."
+        REPO=$1
+        ;;
     esac
     shift
   done
   if [ -z "$REPO" ]; then
     REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) ||
-      die "this folder is not a GitHub repository." "Give its name: gh bot-flow $command OWNER/REPO"
+      die "this folder is not a GitHub repository." \
+        "Give its name: gh bot-flow $command OWNER/REPO"
   fi
 
   ME=$(gh api user --jq .login) || die "sign in first: gh auth login"
@@ -387,44 +522,59 @@ read_project() {
     die "cannot read $REPO as $ME."
   read -r REPO type fork ADMIN DEFAULT PRIVATE FORKING <<<"$info"
   if [ "$command $fork" = "check true" ]; then
-    info=$(gh api "repos/$REPO" --jq .parent.full_name) || die "cannot read $REPO as $ME."
+    info=$(gh api "repos/$REPO" --jq .parent.full_name) ||
+      die "cannot read $REPO as $ME."
     read_project check "$why" "$info"
     return 0
   fi
   if [ "$command $type" = "import User" ] && [ "${REPO%%/*}" = "$ME" ]; then
-    die "$REPO is the public repository. Give the private one." "For example: gh bot-flow import 12 -R my-org/${REPO#*/}"
+    die "$REPO is the public repository. Give the private one." \
+      "For example: gh bot-flow import 12 -R my-org/${REPO#*/}"
   fi
   [ "$type" = Organization ] || die "$REPO is not in an organization." \
     "$why" \
     "An organization is free: https://github.com/account/organizations/new"
   [ "$fork" = false ] || die "$REPO is a fork. Use the original repository."
-  [ "$command" = check ] || [ "$ADMIN" = true ] || die "$ME is not an administrator of $REPO." \
-    "If you have another account in gh, change to it: gh auth switch"
+  [ "$command" = check ] || [ "$ADMIN" = true ] ||
+    die "$ME is not an administrator of $REPO." \
+      "If you have another account in gh, change to it: gh auth switch"
 }
 
 mirror() {
   local email scopes secrets saved='' pr
   local create=0 need_token=1 need_mirror=1 need_check=1 old=0
   # Look at everything first; change only after the yes.
-  read_project mirror \
-    "The public repository has the same name in your account, so the private one must be elsewhere." "$@"
+  read_project mirror "The public repository has the same name in your\
+ account, so the private one must be elsewhere." "$@"
   email=$(gh api user --jq '.email // ""')
-  [ -n "$email" ] || die "your profile has no public email, and each release is signed with it." \
-    "Choose one at https://github.com/settings/profile"
-  scopes=$(gh api user --include 2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes: //p')
+  [ -n "$email" ] ||
+    die "your profile has no public email,\
+ and each release is signed with it." \
+      "Choose one at https://github.com/settings/profile"
+  scopes=$(gh api user --include 2>/dev/null | tr -d '\r' |
+    sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes: //p')
   case ", $scopes," in
     ", ," | *", workflow,"*) ;;
-    *) die "gh needs permission to add workflow files." "Run: gh auth refresh -s workflow" ;;
+    *) die "gh needs permission to add workflow files." \
+      "Run: gh auth refresh -s workflow" ;;
   esac
 
   PUBLIC=$ME/${REPO#*/}
   find_public || die "could not read $PUBLIC." "$REFUSED"
-  case $VISIBILITY in public) ;; '') create=1 ;; *) die "$PUBLIC exists and is $VISIBILITY." ;; esac
-  secrets=$(gh secret list --repo "$REPO" --json name,updatedAt --jq '.[] | "\(.name) \(.updatedAt)"') ||
+  case $VISIBILITY in
+    public) ;;
+    '') create=1 ;;
+    *) die "$PUBLIC exists and is $VISIBILITY." ;;
+  esac
+  secrets=$(gh secret list --repo "$REPO" --json name,updatedAt \
+    --jq '.[] | "\(.name) \(.updatedAt)"') ||
     die "could not read the secrets of $REPO."
-  # A token that was saved before the public repository was made may not reach it.
+  # A token saved before the public repository was made may not reach it.
   saved=$(sed -n 's/^MIRROR_TOKEN //p' <<<"$secrets")
-  if [ "$NEW_TOKEN$create" = 00 ] && [ -n "$saved" ] && [[ ! $saved < $MADE ]]; then need_token=0; fi
+  if [ "$NEW_TOKEN$create" = 00 ] && [ -n "$saved" ] &&
+    [[ ! $saved < $MADE ]]; then
+    need_token=0
+  fi
   if has_file .github/workflows/mirror.yml; then need_mirror=0; fi
   if has_file .github/workflows/check.yml; then
     need_check=0
@@ -435,22 +585,29 @@ mirror() {
     fi
   fi
 
-  if [ $((need_mirror + need_check)) -gt 0 ] && old_branch "$BRANCH"; then old=1; fi
+  if [ $((need_mirror + need_check)) -gt 0 ] && old_branch "$BRANCH"; then
+    old=1
+  fi
 
   say "$REPO  ->  $PUBLIC"
   say
   if [ "$create" = 1 ]; then
     say "  - create the public repository $PUBLIC"
     if [ -n "$MOVED" ]; then
-      say "      WARNING: $PUBLIC is now the old address of $MOVED. After this, a clone with the old"
-      say "      address pushes to the public repository. 'git remote -v' shows the address of a clone."
-      say "      Run this first in each such clone, with the name of its remote:"
+      say "      WARNING: $PUBLIC is now the old address of $MOVED." \
+        "After this, a clone with the old"
+      say "      address pushes to the public repository." \
+        "'git remote -v' shows the address of a clone."
+      say "      Run this first in each such clone," \
+        "with the name of its remote:"
       say "        git remote set-url origin https://github.com/$MOVED.git"
     fi
   else
     ok "$PUBLIC exists and is public"
-    if [ "$need_mirror" = 1 ] && gh api "repos/$PUBLIC/commits?per_page=1" --silent 2>/dev/null; then
-      say "      NOTE: it has files. Each release is a new commit on top, with only the files of the"
+    if [ "$need_mirror" = 1 ] &&
+      gh api "repos/$PUBLIC/commits?per_page=1" --silent 2>/dev/null; then
+      say "      NOTE: it has files. Each release is a new commit on top," \
+        "with only the files of the"
       say "      release. The old files stay in the history."
     fi
   fi
@@ -476,7 +633,8 @@ mirror() {
   confirm "Go on?"
 
   if [ "$create" = 1 ]; then
-    gh repo create "$PUBLIC" --public >/dev/null || die "could not create $PUBLIC."
+    gh repo create "$PUBLIC" --public >/dev/null ||
+      die "could not create $PUBLIC."
     ok "$PUBLIC is created"
   fi
   [ "$need_token" = 0 ] || ask_token
@@ -484,9 +642,10 @@ mirror() {
   if [ $((need_mirror + need_check)) -gt 0 ]; then
     [ "$old" = 0 ] || drop_branch "$BRANCH"
     make_branch "$BRANCH"
-    [ "$need_mirror" = 0 ] ||
-      put_file .github/workflows/mirror.yml "$HERE/templates/workflows/mirror.yml" "$BRANCH"
-    [ "$need_check" = 0 ] || put_file .github/workflows/check.yml "$HERE/templates/check.yml" "$BRANCH"
+    [ "$need_mirror" = 0 ] || put_file .github/workflows/mirror.yml \
+      "$HERE/templates/workflows/mirror.yml" "$BRANCH"
+    [ "$need_check" = 0 ] || put_file .github/workflows/check.yml \
+      "$HERE/templates/check.yml" "$BRANCH"
     pr=$(branch_pr "$BRANCH" "Publish the releases in $PUBLIC" \
       "Each version tag is published in https://github.com/$PUBLIC, after check.yml passes.") ||
       die "could not open the pull request in $REPO."
@@ -499,20 +658,34 @@ mirror() {
   finish
 }
 
-# find_public: reads the repository $PUBLIC. VISIBILITY is empty when it does not exist, and MADE is the
-# time it was made. GitHub answers
-# the old address of a moved repository with the new one: then $PUBLIC does not exist, and MOVED is
-# the repository that the address leads to. Fails when GitHub refuses to show it; REFUSED is its answer.
+# find_public: reads the repository $PUBLIC. Sets:
+#   VISIBILITY  empty when it does not exist
+#   MADE        the time it was made
+#   MOVED       GitHub answers the old address of a moved repository with
+#               the new one: then $PUBLIC does not exist, and MOVED is the
+#               repository that the address leads to
+# Fails when GitHub refuses to show it; REFUSED is its answer.
 find_public() {
-  local info form='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+ (public|private|internal) [0-9TZ:-]+$'
+  local info
+  local form='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+ (public|private|internal) '
+  form="${form}[0-9TZ:-]+\$"
   VISIBILITY='' MOVED='' REFUSED='' MADE=''
-  if ! info=$(gh api "repos/$PUBLIC" --jq '.full_name + " " + .visibility + " " + .created_at' 2>&1); then
-    case $info in *"HTTP 404"*) return 0 ;; *"HTTP 403"*) REFUSED=$info; return 1 ;; *) die "could not read $PUBLIC." "$info" ;; esac
+  if ! info=$(gh api "repos/$PUBLIC" \
+    --jq '.full_name + " " + .visibility + " " + .created_at' 2>&1); then
+    case $info in
+      *"HTTP 404"*) return 0 ;;
+      *"HTTP 403"*) REFUSED=$info; return 1 ;;
+      *) die "could not read $PUBLIC." "$info" ;;
+    esac
   fi
   [[ $info =~ $form ]] || die "could not read $PUBLIC." "$info"
   MADE=${info##* }
   info=${info% *}
-  if [ "$(lower "${info% *}")" = "$(lower "$PUBLIC")" ]; then VISIBILITY=${info##* }; else MOVED=${info% *}; fi
+  if [ "$(lower "${info% *}")" = "$(lower "$PUBLIC")" ]; then
+    VISIBILITY=${info##* }
+  else
+    MOVED=${info% *}
+  fi
 }
 
 finish() {
@@ -526,17 +699,21 @@ finish() {
   say "  https://github.com/$PUBLIC/releases"
 }
 
-# as_agent ARGS: gh with the token of the agent. Only the environment of this call has it.
+# as_agent ARGS: gh with the token of the agent, in this call only.
 as_agent() { GH_TOKEN=$TOKEN gh "$@"; }
 
-# check_agent_token: the token is classic, has the two scopes and is not of this account.
+# check_agent_token: the token is classic, has two scopes, is not of this
+# account.
 check_agent_token() {
   local head scopes
-  AGENT=$(as_agent api user --jq .login 2>/dev/null) || die "GitHub refused the token."
+  AGENT=$(as_agent api user --jq .login 2>/dev/null) ||
+    die "GitHub refused the token."
   [ "$AGENT" != "$ME" ] || die "the token is of $ME, your own account." \
     "Open the link signed in as the agent, for example in a private window."
-  head=$(as_agent api user --include 2>/dev/null) || die "could not check the token."
-  scopes=$(tr -d '\r' <<<"$head" | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes: //p')
+  head=$(as_agent api user --include 2>/dev/null) ||
+    die "could not check the token."
+  scopes=$(tr -d '\r' <<<"$head" |
+    sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes: //p')
   case ", $scopes," in *", repo,"*) ;; *) scopes='' ;; esac
   case ", $scopes," in *", workflow,"*) ;; *) scopes='' ;; esac
   [ -n "$scopes" ] || die "the token needs the scopes repo and workflow." \
@@ -547,37 +724,48 @@ check_agent_token() {
 read_fork() {
   local out
   FORK=$AGENT/${REPO#*/} HAVE_FORK=0
-  if out=$(as_agent api "repos/$FORK" --jq '.full_name + " " + (.parent.full_name // "-")' 2>&1); then
-    [ "$out" = "$FORK $REPO" ] || die "$FORK exists and is not a fork of $REPO." \
-      "Rename or delete it, then run this again."
+  if out=$(as_agent api "repos/$FORK" \
+    --jq '.full_name + " " + (.parent.full_name // "-")' 2>&1); then
+    [ "$out" = "$FORK $REPO" ] ||
+      die "$FORK exists and is not a fork of $REPO." \
+        "Rename or delete it, then run this again."
     HAVE_FORK=1
   else
-    case $out in *"HTTP 404"*) ;; *) die "could not read $FORK." "$out" ;; esac
+    case $out in
+      *"HTTP 404"*) ;;
+      *) die "could not read $FORK." "$out" ;;
+    esac
   fi
 }
 
-# give_triage: the role lets the agent ask for a review, and not write. An account outside the
-# organization gets an invitation, accepted here with its own token.
+# give_triage: the Triage role lets the agent read the project and its pull
+# requests, not write. An account outside the organization gets an
+# invitation, accepted here with its own token.
 give_triage() {
   local id
-  gh api -X PUT "repos/$REPO/collaborators/$AGENT" -f permission=triage --silent ||
-    die "could not give $AGENT the Triage role." "Do it at https://github.com/$REPO/settings/access"
+  gh api -X PUT "repos/$REPO/collaborators/$AGENT" -f permission=triage \
+    --silent ||
+    die "could not give $AGENT the Triage role." \
+      "Do it at https://github.com/$REPO/settings/access"
   id=$(as_agent api "user/repository_invitations?per_page=100" \
     --jq "[.[] | select(.repository.full_name == \"$REPO\")][0].id // \"\"") ||
     die "could not read the invitations of $AGENT."
-  [ -z "$id" ] || as_agent api -X PATCH "user/repository_invitations/$id" --silent ||
+  [ -z "$id" ] ||
+    as_agent api -X PATCH "user/repository_invitations/$id" --silent ||
     die "could not accept the invitation as $AGENT." \
       "Accept it, signed in as $AGENT: https://github.com/$REPO/invitations"
   ok "$AGENT has the Triage role"
 }
 
-# make_fork: GitHub makes the fork in the background, so this waits for its default branch.
+# make_fork: GitHub makes the fork in the background: wait for its default
+# branch.
 make_fork() {
   local try
-  as_agent api -X POST "repos/$REPO/forks" -F default_branch_only=true --silent ||
-    die "could not create $FORK."
+  as_agent api -X POST "repos/$REPO/forks" -F default_branch_only=true \
+    --silent || die "could not create $FORK."
   for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if as_agent api "repos/$FORK/git/ref/heads/$DEFAULT" --silent 2>/dev/null; then
+    if as_agent api "repos/$FORK/git/ref/heads/$DEFAULT" --silent \
+      2>/dev/null; then
       ok "$FORK is created"
       return 0
     fi
@@ -592,57 +780,79 @@ fork_dev() {
     --jq '.[] | select(.ref == "refs/heads/dev") | .object.sha'
 }
 
-# tree_add TREE PATH FILE: prints the tree that has the file. One file in each call: gh sends every -f
-# before the -F, so two files would be mixed.
+# tree_add TREE PATH FILE: prints the tree that has the file. One file per
+# call: gh sends every -f before the -F, so two files would be mixed.
 tree_add() {
   as_agent api -X POST "repos/$FORK/git/trees" -f "base_tree=$1" \
     -f "tree[][path]=$2" -f 'tree[][mode]=100644' -f 'tree[][type]=blob' \
     -F "tree[][content]=@$3" --jq .sha
 }
 
-# add_files: puts the workflow file and the section of AGENTS.md on dev, in one commit on top of what
-# is there. Nothing is forced. Without dev, it starts from the project.
+# add_files: puts the workflow files and the AGENTS.md section on dev, in one
+# commit on top of what is there. Nothing is forced. Without dev, it starts
+# from the project.
 add_files() {
-  local dir=$HERE/templates/workflows base dev parent old tree commit file
-  base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) || die "$REPO has no commits yet."
-  as_agent api -X PATCH "repos/$FORK/git/refs/heads/$DEFAULT" -f "sha=$base" -F force=false --silent ||
+  local dir=$HERE/templates/workflows base dev parent old tree commit file src
+  base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) ||
+    die "$REPO has no commits yet."
+  as_agent api -X PATCH "repos/$FORK/git/refs/heads/$DEFAULT" \
+    -f "sha=$base" -F force=false --silent ||
     die "$DEFAULT of $FORK cannot follow $REPO: it has commits of its own."
   dev=$(fork_dev) || die "could not read the branch dev of $FORK."
   parent=${dev:-$base}
   if [ "$NEED_FILES" = 1 ]; then
-    old=$(as_agent api "repos/$FORK/git/commits/$parent" --jq .tree.sha) || die "could not read $FORK."
+    old=$(as_agent api "repos/$FORK/git/commits/$parent" --jq .tree.sha) ||
+      die "could not read $FORK."
     tree=$old
     AG_FROM=fork AG_REF=$parent AG_NAME=$FORK
     agents_read
-    tree=$(tree_add "$tree" ".github/workflows/sync-fork.yml" "$dir/sync-fork.yml") ||
-      die "could not add the workflow file to $FORK."
+    for file in sync-fork.yml bot-flow-deliver.yml; do
+      src=$dir/$file
+      [ "$file" != bot-flow-deliver.yml ] ||
+        src=$(deliver_caller) || die "could not write the deliver caller."
+      tree=$(tree_add "$tree" ".github/workflows/$file" "$src") ||
+        die "could not add the workflow file $file to $FORK."
+    done
+    # The deliver workflow runs the checks of the project first.
+    # A project with none gets the template.
+    if ! has_file .github/workflows/check.yml; then
+      tree=$(tree_add "$tree" .github/workflows/check.yml \
+        "$HERE/templates/check.yml") || die "could not add check.yml to $FORK."
+    fi
     for file in $(agents_files); do
-      tree=$(tree_add "$tree" "$file" "$AGDIR/new-$file") || die "could not add $file to $FORK."
+      tree=$(tree_add "$tree" "$file" "$AGDIR/new-$file") ||
+        die "could not add $file to $FORK."
     done
     if [ "$tree" != "$old" ]; then
-      commit=$(as_agent api -X POST "repos/$FORK/git/commits" -f "message=Add the bot-flow workflows" \
-        -f "tree=$tree" -f "parents[]=$parent" --jq .sha) || die "could not write to $FORK."
+      commit=$(as_agent api -X POST "repos/$FORK/git/commits" \
+        -f "message=Add the bot-flow workflows" \
+        -f "tree=$tree" -f "parents[]=$parent" --jq .sha) ||
+        die "could not write to $FORK."
       parent=$commit
     fi
   fi
   if [ -z "$dev" ]; then
-    as_agent api -X POST "repos/$FORK/git/refs" -f ref=refs/heads/dev -f "sha=$parent" --silent ||
+    as_agent api -X POST "repos/$FORK/git/refs" -f ref=refs/heads/dev \
+      -f "sha=$parent" --silent ||
       die "could not create the branch dev in $FORK."
   elif [ "$dev" != "$parent" ]; then
-    as_agent api -X PATCH "repos/$FORK/git/refs/heads/dev" -f "sha=$parent" -F force=false --silent ||
+    as_agent api -X PATCH "repos/$FORK/git/refs/heads/dev" \
+      -f "sha=$parent" -F force=false --silent ||
       die "could not update the branch dev of $FORK."
   fi
   ok "the branch dev of $FORK is ready"
 }
 
-# agents_plan: before the yes: reads the files of dev of the fork, or of the project when there is no fork
-# yet, so a wrong AGENTS.md ends the command before any change. add_files reads them again.
+# agents_plan: before the yes, reads the files of dev of the fork, or of the
+# project when there is no fork. A wrong AGENTS.md ends the command before
+# any change. add_files reads them again.
 agents_plan() {
   local dev base
   if [ "$HAVE_FORK" = 1 ]; then
     dev=$(fork_dev) || die "could not read the branch dev of $FORK."
     base=$dev
-    [ -n "$base" ] || base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) ||
+    [ -n "$base" ] ||
+      base=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha) ||
       die "$REPO has no commits yet."
     AG_FROM=fork AG_REF=$base AG_NAME=$FORK
   else
@@ -652,15 +862,16 @@ agents_plan() {
   if [ "$AG_CHANGE" = 0 ]; then
     ok "AGENTS.md tells how a change gets in"
   else
-    say "  - in the same pull request, tell the agent how a change gets in: $(agents_names)"
+    say "  - in the same pull request, tell the agent how a change gets in:" \
+      "$(agents_names)"
     agents_note
   fi
 }
 
-# agents_again: the agent works already. If AGENTS.md lacks the section, a pull request adds it, from the
-# user account, with no token.
+# agents_again: the agent works already. If AGENTS.md lacks the section, a
+# pull request adds it, from the user account, with no token.
 agents_again() {
-  local branch=bot-flow-agents pr file old=0
+  local branch=bot-flow-agents pr file old=0 body
   AG_FROM=project AG_REF=$DEFAULT AG_NAME=$REPO
   agents_read
   if [ "$AG_CHANGE" = 0 ]; then
@@ -671,23 +882,30 @@ agents_again() {
   if old_branch "$branch"; then
     old=1
   elif gh api "repos/$REPO/git/ref/heads/$branch" --silent 2>/dev/null; then
-    pr=$(gh pr list --repo "$REPO" --head "$branch" --state open --json url --jq '.[0].url // ""') ||
+    pr=$(gh pr list --repo "$REPO" --head "$branch" --state open --json url \
+      --jq '.[0].url // ""') ||
       die "could not read the pull requests of $REPO."
-    [ -n "$pr" ] || die "the branch $branch exists in $REPO, with no open pull request." \
-      "Delete it at https://github.com/$REPO/branches, then run this again."
+    [ -n "$pr" ] ||
+      die "the branch $branch exists in $REPO, with no open pull request." \
+        "Delete it at https://github.com/$REPO/branches, then run this again."
   fi
-  say "An agent works on $REPO. AGENTS.md does not have the current section on how a change gets in."
+  say "An agent works on $REPO. AGENTS.md does not have the current section" \
+    "on how a change gets in."
   say
   [ "$old" = 0 ] || say "  - delete the old branch $branch, already accepted"
-  say "  - open a pull request in $REPO, from the branch $branch, with: $(agents_names)"
+  say "  - open a pull request in $REPO, from the branch $branch, with:" \
+    "$(agents_names)"
   agents_note
   say
   confirm "Go on?"
   [ "$old" = 0 ] || drop_branch "$branch"
   make_branch "$branch"
-  for file in $(agents_files); do put_file "$file" "$AGDIR/new-$file" "$branch"; done
-  pr=$(branch_pr "$branch" "Tell agents how a change gets in" \
-    "Adds a short section to AGENTS.md. After it, agents know that they work on dev of the fork.") ||
+  for file in $(agents_files); do
+    put_file "$file" "$AGDIR/new-$file" "$branch"
+  done
+  body="Adds a short section to AGENTS.md."
+  body="$body After it, agents know that they work on dev of the fork."
+  pr=$(branch_pr "$branch" "Tell agents how a change gets in" "$body") ||
     die "could not open the pull request in $REPO."
   ok "the pull request is open"
   say
@@ -695,32 +913,56 @@ agents_again() {
   say "  $pr"
 }
 
-# open_pr: prints the pull request of dev. The new workflow may open it first.
+# open_pr: prints the pull request of dev. It comes from deliver/dev, as
+# every pull request of the flow, so the return resets dev after the merge.
+# The workflow of the fork may open it first. It ends with 1 after a message
+# of its own, with 2 without one.
 open_pr() {
-  local find="repos/$REPO/pulls?state=open&head=$AGENT:dev" url
-  url=$(as_agent api "$find" --jq '.[0].html_url // ""') || return 1
+  local find="repos/$REPO/pulls?state=open&head=$AGENT:deliver/dev" url head
+  local body="After this, $AGENT works on its branch dev."
+  body="$body A push of checked work to dev opens a draft pull request here."
+  url=$(as_agent api "$find" --jq '.[0].html_url // ""') || return 2
   if [ -z "$url" ]; then
-    url=$(as_agent api -X POST "repos/$REPO/pulls" -f "title=Let $AGENT work on this project" \
-      -f "head=$AGENT:dev" -f "base=$DEFAULT" \
-      -f "body=After this, $AGENT works on its branch dev, and opens a pull request here with gh bot-flow ready." \
+    head=$(fork_dev) && [ -n "$head" ] || return 2
+    # deliver/dev goes to the head of dev, never forced.
+    as_agent api -X POST "repos/$FORK/git/refs" \
+      -f ref=refs/heads/deliver/dev -f "sha=$head" --silent 2>/dev/null ||
+      as_agent api -X PATCH "repos/$FORK/git/refs/heads/deliver/dev" \
+        -f "sha=$head" -F force=false --silent ||
+      die "could not put deliver/dev of $FORK at the head of dev." \
+        "If it has commits that dev lacks, delete it at" \
+        "https://github.com/$FORK/branches, then run this again."
+    url=$(as_agent api -X POST "repos/$REPO/pulls" \
+      -f "title=Let $AGENT work on this project" \
+      -f "head=$AGENT:deliver/dev" -f "base=$DEFAULT" -f "body=$body" \
       --jq .html_url 2>/dev/null) ||
-      url=$(as_agent api "$find" --jq '.[0].html_url // ""') || return 1
+      url=$(as_agent api "$find" --jq '.[0].html_url // ""') || return 2
   fi
-  [ -n "$url" ] && say "$url"
+  [ -n "$url" ] || return 2
+  say "$url"
 }
 
 init() {
-  local role pr secrets triage=0 allow=0
+  local role pr secrets waiting triage=0 allow=0
   NEED_FILES=1
-  read_project init "In a personal repository, every collaborator can write. In an organization, not." "$@"
-  [ "$DEFAULT" != dev ] || die "the main branch of $REPO is dev, and the agent needs that name." \
-    "Rename it at https://github.com/$REPO/branches"
+  read_project init "In a personal repository, every collaborator can write.\
+ In an organization, not." "$@"
+  [ "$DEFAULT" != dev ] ||
+    die "the main branch of $REPO is dev, and the agent needs that name." \
+      "Rename it at https://github.com/$REPO/branches"
   secrets=$(gh secret list --repo "$REPO" --json name --jq '.[].name') ||
     die "could not read the secrets of $REPO."
-  if has_file .github/workflows/sync-fork.yml; then
+  if has_file .github/workflows/sync-fork.yml &&
+    has_file .github/workflows/bot-flow-deliver.yml; then
     NEED_FILES=0
   fi
-  if [ "$NEED_FILES" = 0 ] && [ "$NEW_TOKEN" = 0 ] && grep -qx FORK_SYNC_TOKEN <<<"$secrets"; then
+  if [ "$NEED_FILES" = 0 ] && [ "$DELIVER_SET" = 1 ]; then
+    say "  NOTE: $REPO keeps its list of branches that deliver by themselves:" \
+      "the branches: line of" \
+      ".github/workflows/bot-flow-deliver.yml."
+  fi
+  if [ "$NEED_FILES" = 0 ] && [ "$NEW_TOKEN" = 0 ] &&
+    grep -qx FORK_SYNC_TOKEN <<<"$secrets"; then
     agents_again
     return 0
   fi
@@ -728,10 +970,12 @@ init() {
   say "The agent needs its own GitHub account. If it has none yet, create it:"
   say "  https://github.com/signup"
   say
-  say "Then create a token of that account. Only you can do it, on the GitHub site. The token writes to"
+  say "Then create a token of that account. Only you can do it, on the GitHub" \
+    "site. The token writes to"
   say "the agent's fork and opens pull requests. It cannot write to $REPO."
   say
-  say "  1. Open this link, signed in as the agent. The permissions are filled in."
+  say "  1. Open this link, signed in as the agent." \
+    "The permissions are filled in."
   say "     https://github.com/settings/tokens/new?scopes=repo,workflow&description=bot-flow"
   say "  2. Choose when it expires, and click 'Generate token'."
   say "  3. Copy it and paste it here."
@@ -739,24 +983,37 @@ init() {
   read_token
   check_agent_token
   read_fork
-  role=$(gh api "repos/$REPO/collaborators/$AGENT/permission" --jq .role_name 2>/dev/null) || role=none
+  role=$(gh api "repos/$REPO/collaborators/$AGENT/permission" \
+    --jq .role_name 2>/dev/null) || role=none
   case $role in none | read | '') triage=1 ;; esac
-  if [ "$HAVE_FORK" = 0 ] && [ "$PRIVATE" = true ] && [ "$FORKING" != true ]; then allow=1; fi
+  if [ "$HAVE_FORK" = 0 ] && [ "$PRIVATE" = true ] &&
+    [ "$FORKING" != true ]; then
+    allow=1
+  fi
 
   say
   say "$AGENT  ->  $FORK  ->  $REPO"
   say
   case $role in
-    none | read | '') say "  - give $AGENT the Triage role in $REPO: it can read, and not write" ;;
+    none | read | '')
+      say "  - give $AGENT the Triage role in $REPO: it can read, and not write"
+      ;;
     triage) ok "$AGENT has the Triage role" ;;
     *)
-      say "      NOTE: $AGENT can write to $REPO (role: $role). Choose Triage at"
+      say "      NOTE: $AGENT can write to $REPO (role: $role)." \
+        "Choose Triage at"
       say "      https://github.com/$REPO/settings/access"
       ;;
   esac
-  [ "$allow" = 0 ] || say "  - allow forks of $REPO, only for those who can read it"
-  if [ "$HAVE_FORK" = 1 ]; then ok "$FORK exists"; else say "  - create the fork $FORK"; fi
-  say "  - save the token in $REPO"
+  [ "$allow" = 0 ] ||
+    say "  - allow forks of $REPO, only for those who can read it"
+  if [ "$HAVE_FORK" = 1 ]; then
+    ok "$FORK exists"
+  else
+    say "  - create the fork $FORK"
+  fi
+  say "  - save the token in $REPO and in $FORK, and turn on the workflows of" \
+    "$FORK"
   if [ "$NEED_FILES" = 1 ]; then
     say "  - open a pull request in $REPO with the workflow files"
     agents_plan
@@ -767,18 +1024,54 @@ init() {
   [ "$triage" = 0 ] || give_triage
   if [ "$allow" = 1 ]; then
     gh api -X PATCH "repos/$REPO" -F allow_forking=true --silent ||
-      die "could not allow forks of $REPO." "The organization may not allow them. Look for 'forking' at" \
+      die "could not allow forks of $REPO." \
+        "The organization may not allow them. Look for 'forking' at" \
         "https://github.com/organizations/${REPO%%/*}/settings/member_privileges"
     ok "forks of $REPO are allowed"
   fi
   [ "$HAVE_FORK" = 1 ] || make_fork
-  printf '%s' "$TOKEN" | gh secret set FORK_SYNC_TOKEN --repo "$REPO" >/dev/null ||
+  printf '%s' "$TOKEN" |
+    gh secret set FORK_SYNC_TOKEN --repo "$REPO" >/dev/null ||
     die "could not save the token in $REPO."
   ok "the token is saved in $REPO"
+  # The workflow of the fork opens the pull requests with it.
+  # The token goes only to gh secret set.
+  printf '%s' "$TOKEN" |
+    as_agent secret set UPSTREAM_PR_TOKEN --repo "$FORK" >/dev/null ||
+    die "could not save the token in $FORK."
+  ok "the token is saved in $FORK"
   add_files
+  waiting=''
   if [ "$NEED_FILES" = 1 ]; then
-    pr=$(open_pr) || die "could not open the pull request in $REPO." "Run this again."
+    # A pull request from deliver/dev that waits: the workflow updates it.
+    waiting=$(as_agent api \
+      "repos/$REPO/pulls?state=open&head=$AGENT:deliver/dev" \
+      --jq '.[0].head.sha // ""') || waiting=''
+    pr=$(open_pr) || {
+      [ $? = 1 ] ||
+        die "could not open the pull request in $REPO." "Run this again."
+      exit 1
+    }
     ok "the pull request is open"
+  fi
+  # After the first push and pull request, so that they start no delivery.
+  as_agent api -X PUT "repos/$FORK/actions/permissions" -F enabled=true \
+    --silent ||
+    die "could not turn on the workflows of $FORK." \
+      "Turn them on, signed in as $AGENT: https://github.com/$FORK/actions"
+  ok "the workflows of $FORK are on"
+  # dev moved on: the workflow runs the checks, then updates the pull request.
+  if [ -n "$waiting" ] && [ "$waiting" != "$(fork_dev)" ]; then
+    if as_agent workflow run bot-flow-deliver.yml --ref dev -R "$FORK" \
+      >/dev/null; then
+      ok "the workflow of $FORK checks dev and then updates the pull request"
+    else
+      say "  NOTE: the pull request waits at an older head of dev." \
+        "Start it, signed in as $AGENT:" \
+        "gh bot-flow deliver dev -R $REPO"
+    fi
+  fi
+  if [ "$NEED_FILES" = 1 ]; then
     say
     say "Accept it, and the agent can start:"
     say "  $pr"
@@ -788,77 +1081,105 @@ init() {
   say "The agent works in its fork, on the branch dev:"
   say "  git clone --branch dev https://github.com/$FORK.git"
   say
-  say "When its work is checked, the agent runs: gh bot-flow ready COMMIT"
+  say "When its work is checked, the agent pushes it to dev:" \
+    "a draft pull request opens here."
   if [ "$PRIVATE" = true ]; then
     say
-    say "To run your checks on its pull requests, choose 'Run workflows from fork pull requests':"
+    say "To run your checks on its pull requests, choose" \
+      "'Run workflows from fork pull requests':"
     say "  https://github.com/$REPO/settings/actions"
   fi
 }
 
-# clean: a title or a name from outside, without control characters.
+# clean: drops control characters from a title or a name from outside.
 clean() { tr -d '\000-\037\177'; }
 
 # lower TEXT: in small letters, to compare names of repositories.
 lower() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
 
-# quiet_git ARGS: git in the temporary clone, without hooks, with the login of gh.
+# quiet_git ARGS: git in the temporary clone, without hooks, with the login
+# of gh.
 quiet_git() {
   git -C "$WORK" -c core.hooksPath=/dev/null -c credential.helper= \
     -c credential.helper='!gh auth git-credential' "$@"
 }
 
-# import brings a pull request of the public repository into the project. All its changes become one
-# commit, by the same author, on the branch contribution-N. The line "Contribution:" in the message
-# tells mirror-push which commit was accepted, so the release can be linked to it.
+# import brings a pull request of the public repository into the project.
+# All its changes become one commit, by the same author, on the branch
+# contribution-N. The line "Contribution:" in the message tells mirror-push
+# which commit was accepted, so the release can be linked to it.
 import() {
-  local number='' link='' repo='' args=() info state base head login files title pr branch old='' from tip commit msg author
+  local number='' link='' repo='' args=()
+  local info state base head login files title pr branch old=''
+  local from tip commit msg author ref
+  local form='^(https?://)?github\.com/([^/]+/[^/]+)/pull/([0-9]+)([/?#].*)?$'
   while [ $# -gt 0 ]; do
     case $1 in
-      [0-9]* | '#'[0-9]*) [ -z "$number" ] || die "only one pull request at a time."; number=${1#\#} ;;
+      [0-9]* | '#'[0-9]*)
+        [ -z "$number" ] || die "only one pull request at a time."
+        number=${1#\#}
+        ;;
       *github.com/*/pull/*)
         [ -z "$number" ] || die "only one pull request at a time."
-        [[ $1 =~ ^(https?://)?github\.com/([^/]+/[^/]+)/pull/([0-9]+)([/?#].*)?$ ]] ||
+        [[ $1 =~ $form ]] ||
           die "$1 is not a link to a pull request."
         link=${BASH_REMATCH[2]} number=${BASH_REMATCH[3]}
         ;;
       -R | --repo)
-        [ $# -gt 1 ] || die "$1 needs the private repository." "For example: gh bot-flow import 12 -R my-org/my-app"
+        [ $# -gt 1 ] || die "$1 needs the private repository." \
+          "For example: gh bot-flow import 12 -R my-org/my-app"
         [ -z "$repo" ] || die "only one repository at a time."
         repo=$2
         shift
         ;;
-      --repo=*) [ -z "$repo" ] || die "only one repository at a time."; repo=${1#--repo=} ;;
+      --repo=*)
+        [ -z "$repo" ] || die "only one repository at a time."
+        repo=${1#--repo=}
+        ;;
       -*) args+=("$1") ;;
-      *) die "unknown argument $1." "Give the private repository with -R: gh bot-flow import 12 -R $1" ;;
+      *) die "unknown argument $1." \
+        "Give the private repository with -R: gh bot-flow import 12 -R $1" ;;
     esac
     shift
   done
-  read_project import "bot-flow works only in an organization." ${args[@]+"${args[@]}"} ${repo:+"$repo"}
-  [[ $number =~ ^[1-9][0-9]*$ ]] || die "tell which pull request." "For example: gh bot-flow import 12 -R $REPO"
+  read_project import "bot-flow works only in an organization." \
+    ${args[@]+"${args[@]}"} ${repo:+"$repo"}
+  [[ $number =~ ^[1-9][0-9]*$ ]] || die "tell which pull request." \
+    "For example: gh bot-flow import 12 -R $REPO"
   PUBLIC=$ME/${REPO#*/} branch=contribution-$number
   if [ -n "$link" ] && [ "$(lower "$link")" != "$(lower "$PUBLIC")" ]; then
     die "$link is not the public repository of $REPO." \
-      "The public repository is that of the account in gh: $PUBLIC. If $link is yours, change to it: gh auth switch"
+      "The public repository is that of the account in gh: $PUBLIC.\
+ If $link is yours, change to it: gh auth switch"
   fi
   find_public || die "could not read $PUBLIC." "$REFUSED"
-  [ -z "$MOVED" ] || die "$PUBLIC is the old address of $MOVED, and there is no public repository." \
-    "To create it: gh bot-flow mirror $REPO"
+  [ -z "$MOVED" ] ||
+    die "$PUBLIC is the old address of $MOVED, and there is no public\
+ repository." \
+      "To create it: gh bot-flow mirror $REPO"
   info=$(gh api "repos/$PUBLIC/pulls/$number" \
-    --jq '[.state, .base.ref, .head.sha, .user.login, .changed_files, .title] | map(tostring) | join(" ")' 2>&1) ||
+    --jq '[.state, .base.ref, .head.sha, .user.login, .changed_files, .title]
+      | map(tostring) | join(" ")' 2>&1) ||
     die "could not read the pull request $number of $PUBLIC." "$info"
   read -r state base head login files title <<<"$(clean <<<"$info")"
-  [ "$state" = open ] || die "the pull request $number of $PUBLIC is $state."
-  [ "$files" -le 3000 ] || die "the pull request changes $files files, too many to check."
-  # A workflow from outside would run in the private project, where it could read the secrets.
+  [ "$state" = open ] ||
+    die "the pull request $number of $PUBLIC is $state."
+  [ "$files" -le 3000 ] ||
+    die "the pull request changes $files files, too many to check."
+  # A workflow from outside would run in the private project, where it could
+  # read the secrets.
   files=$(gh api --paginate "repos/$PUBLIC/pulls/$number/files?per_page=100" \
-    --jq '.[] | (.filename, (.previous_filename // empty))') || die "could not read the files of the pull request."
+    --jq '.[] | (.filename, (.previous_filename // empty))') ||
+    die "could not read the files of the pull request."
   if grep -Eiq '^"?\.github/' <<<"$files"; then
-    die "the pull request changes files in .github/, which could read the secrets of $REPO." \
+    die "the pull request changes files in .github/, which could read the\
+ secrets of $REPO." \
       "Read it, and make that change yourself: https://github.com/$PUBLIC/pull/$number/files"
   fi
   pr=$(gh api "repos/$REPO/pulls?state=all&head=${REPO%%/*}:$branch" \
-    --jq '.[0] // empty | [(if .merged_at then "merged" else .state end), .html_url] | join(" ")') ||
+    --jq '.[0] // empty
+      | [(if .merged_at then "merged" else .state end), .html_url]
+      | join(" ")') ||
     die "could not read the pull requests of $REPO."
   case $pr in
     merged*)
@@ -871,31 +1192,44 @@ import() {
   WORK=$(mktemp -d)
   trap 'rm -rf "$WORK"' EXIT
   git init -q "$WORK"
-  quiet_git fetch -q --no-tags "https://github.com/$REPO.git" "+refs/heads/$DEFAULT:refs/project" ||
+  quiet_git fetch -q --no-tags "https://github.com/$REPO.git" \
+    "+refs/heads/$DEFAULT:refs/project" ||
     die "could not download $REPO."
-  quiet_git fetch -q --no-tags "https://github.com/$PUBLIC.git" "+refs/heads/$base:refs/base" \
-    "+refs/pull/$number/head:refs/head" || die "could not download the pull request."
-  [ "$(quiet_git rev-parse refs/head)" = "$head" ] || die "the pull request changed just now." "Run this again."
-  from=$(quiet_git merge-base refs/base refs/head) || die "the pull request does not start from $PUBLIC."
+  quiet_git fetch -q --no-tags "https://github.com/$PUBLIC.git" \
+    "+refs/heads/$base:refs/base" "+refs/pull/$number/head:refs/head" ||
+    die "could not download the pull request."
+  [ "$(quiet_git rev-parse refs/head)" = "$head" ] ||
+    die "the pull request changed just now." "Run this again."
+  from=$(quiet_git merge-base refs/base refs/head) ||
+    die "the pull request does not start from $PUBLIC."
   tip=refs/project
-  if [ -n "$(gh api "repos/$REPO/git/matching-refs/heads/$branch" --jq ".[] | select(.ref == \"refs/heads/$branch\") | .ref")" ]; then
+  ref=$(gh api "repos/$REPO/git/matching-refs/heads/$branch" \
+    --jq ".[] | select(.ref == \"refs/heads/$branch\") | .ref") || ref=''
+  if [ -n "$ref" ]; then
     # It was brought before: add only what is new since then.
-    quiet_git fetch -q --no-tags "https://github.com/$REPO.git" "+refs/heads/$branch:refs/before" ||
+    quiet_git fetch -q --no-tags "https://github.com/$REPO.git" \
+      "+refs/heads/$branch:refs/before" ||
       die "could not download the branch $branch."
     tip=refs/before
-    # The mark of the newest commit that has one for this pull request. In that commit it is the last one:
-    # the first line is the title, which someone else wrote. awk reads to the end, so that git does not
-    # stop half way.
-    old=$(quiet_git log --format='%x01%B' refs/before | awk -v mark="Contribution: $PUBLIC#$number " '
+    # The mark of the newest commit that has one for this pull request.
+    # In that commit it is the last one: the first line is the title, which
+    # someone else wrote. awk reads to the end, so that git does not stop
+    # half way.
+    old=$(quiet_git log --format='%x01%B' refs/before |
+      awk -v mark="Contribution: $PUBLIC#$number " '
       sub(/^\001/, "") && found != "" { done = 1 }
       !done && index($0, mark) == 1 {
         sha = substr($0, length(mark) + 1, 40)
-        if (length(sha) == 40 && sha !~ /[^0-9a-f]/ && substr($0, length(mark) + 41, 4) == " by ") found = sha
+        if (length(sha) == 40 && sha !~ /[^0-9a-f]/ &&
+            substr($0, length(mark) + 41, 4) == " by ") found = sha
       }
       END { print found }')
-    [ -n "$old" ] || die "$REPO has a branch $branch that this command did not make." "Rename or delete it."
+    [ -n "$old" ] ||
+      die "$REPO has a branch $branch that this command did not make." \
+        "Rename or delete it."
     quiet_git cat-file -e "$old^{commit}" 2>/dev/null ||
-      quiet_git fetch -q --no-tags "https://github.com/$PUBLIC.git" "$old" || die "could not download $old."
+      quiet_git fetch -q --no-tags "https://github.com/$PUBLIC.git" "$old" ||
+      die "could not download $old."
     from=$old
   fi
 
@@ -904,10 +1238,12 @@ import() {
   say "  $title"
   say "  by $login"
   say
-  quiet_git --no-pager diff --no-ext-diff --no-textconv --no-color --stat=100 "$from" refs/head | sed 's/^/  /'
+  quiet_git --no-pager diff --no-ext-diff --no-textconv --no-color \
+    --stat=100 "$from" refs/head | sed 's/^/  /'
   say
   if [ "$old" != "$head" ]; then
-    say "Its code will run in your checks, inside the private project. Read it first:"
+    say "Its code will run in your checks, inside the private project." \
+      "Read it first:"
     say "  https://github.com/$PUBLIC/pull/$number/files"
     say
   fi
@@ -918,20 +1254,26 @@ import() {
     msg="$title
 
 Contribution: $PUBLIC#$number $head by $login"
-    # One commit with all the changes, then the same commit on top of the project. Git compares the
-    # three versions, so the private files and the newer work stay.
-    commit=$(GIT_AUTHOR_NAME=$author GIT_AUTHOR_EMAIL=$(quiet_git log -1 --format='%ae' refs/head) \
+    # One commit with all the changes, then the same commit on top of the
+    # project. Git compares the three versions, so the private files and the
+    # newer work stay.
+    commit=$(GIT_AUTHOR_NAME=$author \
+      GIT_AUTHOR_EMAIL=$(quiet_git log -1 --format='%ae' refs/head) \
       GIT_COMMITTER_NAME=$ME GIT_COMMITTER_EMAIL=$ME@users.noreply.github.com \
-      quiet_git commit-tree "refs/head^{tree}" -p "$from" -m "$msg") || die "could not make the commit."
+      quiet_git commit-tree "refs/head^{tree}" -p "$from" -m "$msg") ||
+      die "could not make the commit."
     quiet_git checkout -q --detach "$tip"
-    if ! GIT_COMMITTER_NAME=$ME GIT_COMMITTER_EMAIL=$ME@users.noreply.github.com \
-      quiet_git -c commit.gpgsign=false cherry-pick "$commit" >/dev/null 2>&1; then
+    if ! GIT_COMMITTER_NAME=$ME \
+      GIT_COMMITTER_EMAIL=$ME@users.noreply.github.com \
+      quiet_git -c commit.gpgsign=false cherry-pick "$commit" \
+      >/dev/null 2>&1; then
       files=$(quiet_git diff --name-only --diff-filter=U)
       [ -n "$files" ] || die "the project already has these changes."
       die "the pull request conflicts with $REPO in:" "$files" \
         "Publish a new version, and ask $login to update the pull request."
     fi
-    quiet_git push -q "https://github.com/$REPO.git" "HEAD:refs/heads/$branch" ||
+    quiet_git push -q "https://github.com/$REPO.git" \
+      "HEAD:refs/heads/$branch" ||
       die "could not write the branch $branch in $REPO."
     ok "the branch $branch is ready"
   fi
@@ -939,7 +1281,8 @@ Contribution: $PUBLIC#$number $head by $login"
   case $pr in
     open*) pr=${pr#* } ;;
     *)
-      pr=$(gh pr create --repo "$REPO" --head "$branch" --base "$DEFAULT" --title "$title" \
+      pr=$(gh pr create --repo "$REPO" --head "$branch" --base "$DEFAULT" \
+        --title "$title" \
         --body "From https://github.com/$PUBLIC/pull/$number, by $login.") ||
         die "could not open the pull request in $REPO." "Run this again."
       ;;
@@ -955,36 +1298,54 @@ Contribution: $PUBLIC#$number $head by $login"
 # The lines of check. A problem counts, a note does not.
 good() { printf '  ok    %s\n' "$1"; }
 more() { [ $# -eq 0 ] || printf '        %s\n' "$@"; }
-bad() { PROBLEMS=$((PROBLEMS + 1)); printf '  FAIL  %s\n' "$1"; shift; more "$@"; }
+bad() {
+  PROBLEMS=$((PROBLEMS + 1))
+  printf '  FAIL  %s\n' "$1"
+  shift
+  more "$@"
+}
 note() { printf '  note  %s\n' "$1"; shift; more "$@"; }
-unseen() { UNSEEN=$((UNSEEN + 1)); printf '  ?     %s\n' "$1"; shift; more "$@"; }
+unseen() {
+  UNSEEN=$((UNSEEN + 1))
+  printf '  ?     %s\n' "$1"
+  shift
+  more "$@"
+}
 
-# look PATH JQ: puts the answer in GOT. Fails when GitHub hides it or it does not exist. Another
-# failure, for example of the network, ends the command, so it is never taken for a problem.
+# look PATH JQ: puts the answer in GOT. Fails when GitHub hides it or it does
+# not exist. Another failure, for example of the network, ends the command:
+# it is never taken for a problem.
 look() {
   if GOT=$(gh api "$1" --jq "$2" 2>&1); then return 0; fi
   case $GOT in *"HTTP 404"* | *"HTTP 403"*) GOT=''; return 1 ;; esac
   die "could not read $1." "$GOT"
 }
 
-# check_run REPO FILE BRANCH SAVED WHAT FIX: the last finished run of a workflow. An empty BRANCH is
-# any. SAVED is when its token was saved, or nothing: a failure from before that is old.
+# check_run REPO FILE BRANCH SAVED WHAT FIX: the last finished run of a
+# workflow. An empty BRANCH is any. SAVED is when its token was saved, or
+# nothing: a failure from before that is old.
 check_run() {
   local path="repos/$1/actions/workflows/$2" state result when url
-  if ! look "$path" .state; then unseen "$2 of $1: $ME cannot see it"; return 0; fi
+  if ! look "$path" .state; then
+    unseen "$2 of $1: $ME cannot see it"
+    return 0
+  fi
   state=$GOT
   if [ "$state" != active ]; then
-    bad "$2 is disabled in $1" "Enable it: https://github.com/$1/actions/workflows/$2"
+    bad "$2 is disabled in $1" \
+      "Enable it: https://github.com/$1/actions/workflows/$2"
     return 0
   fi
   look "$path/runs?status=completed&per_page=1${3:+&branch=$3}" \
-    '.workflow_runs[0] // empty | [.conclusion, .run_started_at, .html_url] | join(" ")' || GOT=''
+    '.workflow_runs[0] // empty
+      | [.conclusion, .run_started_at, .html_url] | join(" ")' || GOT=''
   if [ -z "$GOT" ]; then note "$5: it has not run yet"; return 0; fi
   read -r result when url <<<"$GOT"
   if [ "$result" = success ]; then
     good "$5: it last worked on ${when%%T*}"
   elif [ -n "$4" ] && [[ $4 > $when ]]; then
-    note "$5: it failed on ${when%%T*}, before the token was replaced" "The next run tells if it works."
+    note "$5: it failed on ${when%%T*}, before the token was replaced" \
+      "The next run tells if it works."
   else
     bad "$5: it failed on ${when%%T*}" "See why: $url" "$6"
   fi
@@ -997,10 +1358,14 @@ check_version() {
   latest=$GOT
   for file in "$@"; do
     GOT=$(gh api "repos/$REPO/contents/.github/workflows/$file?ref=$DEFAULT" \
-      -H 'Accept: application/vnd.github.raw') || die "could not read $file of $REPO."
-    GOT=$(grep -Eo 'rolfsimoes/(gh-)?bot-flow/[a-z-]+@[^ ]+' <<<"$GOT") || continue
+      -H 'Accept: application/vnd.github.raw') ||
+      die "could not read $file of $REPO."
+    GOT=$(grep -Eo 'rolfsimoes/(gh-)?bot-flow/[a-z-]+@[^ ]+' <<<"$GOT") ||
+      continue
     calls=1
-    if grep -Eqv "^$SOURCE/[a-z-]+@$latest\$" <<<"$GOT"; then old="$old $file"; fi
+    if grep -Eqv "^$SOURCE/[a-z-]+@$latest\$" <<<"$GOT"; then
+      old="$old $file"
+    fi
   done
   [ "$calls" = 1 ] || return 0
   say
@@ -1010,7 +1375,8 @@ check_version() {
     "update it, see: https://github.com/$SOURCE/blob/main/docs/reference.md#updates"
 }
 
-# check_agents_md: AGENTS.md of the project holds the section. A note, never a problem.
+# check_agents_md: AGENTS.md of the project holds the section.
+# A note, never a problem.
 check_agents_md() {
   local rc=0
   AG_FROM=project AG_REF=$DEFAULT AG_NAME=$REPO
@@ -1029,13 +1395,15 @@ check_agents_md() {
 # saved NAME: when the secret was saved, from SECRETS, or nothing.
 saved() { sed -n "s/^$1 //p" <<<"$SECRETS"; }
 
-# The agent is who opened the last pull request from the branch dev, bot-flow-pr or bot-flow-hotfix/* of a fork,
-# and has a role here. Nothing here looks at the fork: its secrets and runs do not matter.
+# The agent is who opened the last pull request from a branch deliver/* of a
+# fork, and has a role here. Nothing here looks at the fork: its secrets and
+# runs do not matter.
 check_agent() {
-  local token='' fork status ahead open fix="Its token may have expired: gh bot-flow init $REPO --new-token"
+  local token='' fork status ahead open
+  local fix="Its token may have expired: gh bot-flow init $REPO --new-token"
   say
   say "Agent"
-  if [ "$HAS_SYNC" = 0 ] && [ "$HAS_PR" = 0 ]; then
+  if [ "$HAS_SYNC" = 0 ]; then
     note "not set up" "To set it up: gh bot-flow init $REPO"
     return 0
   fi
@@ -1045,35 +1413,51 @@ check_agent() {
   else
     bad "sync-fork.yml is missing" "Run: gh bot-flow init $REPO"
   fi
-  [ "$HAS_PR" = 0 ] || note "upstream-pr.yml is no longer needed" "Remove it in the next pull request."
+  [ "$HAS_DELIVER" = 1 ] ||
+    bad "bot-flow-deliver.yml is missing" "Run: gh bot-flow init $REPO"
+  if [ "$HAS_DELIVER" = 1 ] && [ "$HAS_CHECK" = 0 ]; then
+    bad "check.yml is missing, and bot-flow-deliver.yml runs it first" \
+      "Add one for the checks of the project: https://github.com/$SOURCE/blob/main/templates/check.yml"
+  fi
   if [ "$ADMIN" = true ]; then
     token=$(saved FORK_SYNC_TOKEN)
     if [ -n "$token" ]; then
       good "the token is saved in $REPO"
     else
-      bad "the secret FORK_SYNC_TOKEN is missing in $REPO" "Run: gh bot-flow init $REPO --new-token"
+      bad "the secret FORK_SYNC_TOKEN is missing in $REPO" \
+        "Run: gh bot-flow init $REPO --new-token"
     fi
   else
     unseen "the token in $REPO: only an administrator can see if it is there"
   fi
-  [ "$HAS_SYNC" = 0 ] || check_run "$REPO" sync-fork.yml "$DEFAULT" "$token" "updating the fork" "$fix"
+  [ "$HAS_SYNC" = 0 ] || check_run "$REPO" sync-fork.yml "$DEFAULT" "$token" \
+    "updating the fork" "$fix"
 
-  look "repos/$REPO/pulls?state=all&sort=created&direction=desc&per_page=100" '[.[]
-    | select((.head.ref == "dev" or .head.ref == "bot-flow-pr" or (.head.ref | startswith("bot-flow-hotfix/")))
+  look "repos/$REPO/pulls?state=all&sort=created&direction=desc&per_page=100" \
+    '[.[]
+    | select((.head.ref | startswith("deliver/"))
       and (.head.repo.fork // false))
-    | select(.author_association | IN("COLLABORATOR", "MEMBER", "OWNER"))][0].head.repo.full_name // ""' ||
+    | select(.author_association | IN("COLLABORATOR", "MEMBER", "OWNER"))]
+    | .[0].head.repo.full_name // ""' ||
     GOT=''
   fork=$GOT
   if [ -z "$fork" ]; then
-    unseen "the fork: no pull request came from the branch dev or bot-flow-pr of a fork"
+    unseen "the fork: no pull request came from a branch deliver/* of a fork"
     return 0
   fi
   AGENT=${fork%%/*}
-  if [ "$ADMIN" = true ] && look "repos/$REPO/collaborators/$AGENT/permission" .role_name; then
+  if [ "$ADMIN" = true ] &&
+    look "repos/$REPO/collaborators/$AGENT/permission" .role_name; then
     case $GOT in
       triage) good "$AGENT can read $REPO, and not write" ;;
-      read | none) bad "$AGENT does not have the Triage role (role: $GOT)" "Run: gh bot-flow init $REPO --new-token" ;;
-      *) note "$AGENT can write to $REPO (role: $GOT)" "Choose Triage: https://github.com/$REPO/settings/access" ;;
+      read | none)
+        bad "$AGENT does not have the Triage role (role: $GOT)" \
+          "Run: gh bot-flow init $REPO --new-token"
+        ;;
+      *)
+        note "$AGENT can write to $REPO (role: $GOT)" \
+          "Choose Triage: https://github.com/$REPO/settings/access"
+        ;;
     esac
   fi
 
@@ -1082,7 +1466,10 @@ check_agent() {
     case $status in
       identical) good "$DEFAULT of the fork is up to date" ;;
       behind) bad "$DEFAULT of the fork is behind $REPO" "$fix" ;;
-      *) bad "$DEFAULT of the fork has commits of its own" "Move them to dev: $DEFAULT only follows $REPO." ;;
+      *)
+        bad "$DEFAULT of the fork has commits of its own" \
+          "Move them to dev: $DEFAULT only follows $REPO."
+        ;;
     esac
   fi
   if ! look "repos/$REPO/compare/$DEFAULT...$AGENT:dev" .ahead_by; then
@@ -1091,38 +1478,44 @@ check_agent() {
   fi
   ahead=$GOT
   look "repos/$REPO/pulls?state=open&per_page=100" '.[]
-    | select(.head.label == "'"$AGENT"':dev" or .head.label == "'"$AGENT"':bot-flow-pr"
-      or (.head.label | startswith("'"$AGENT"':bot-flow-hotfix/")))
-    | (if .draft then "a draft is not ready yet: " else "a pull request waits for you: " end) + .html_url' ||
+    | select(.head.label | startswith("'"$AGENT"':deliver/"))
+    | (if .draft then "a draft is not ready yet: "
+      else "a pull request waits for you: " end) + .html_url' ||
     GOT=''
   open=$GOT
   if [ -n "$open" ]; then
     while IFS= read -r status; do note "$status"; done <<<"$open"
   elif [ "$ahead" != 0 ]; then
-    note "dev has work that is not in a pull request yet" "When it is checked, the agent runs: gh bot-flow ready COMMIT"
+    note "dev has work that is not in a pull request yet" \
+      "A push to dev delivers it when the checks of the fork pass."
   fi
 }
 
 check_mirror() {
-  local token='' drafts
+  local token='' drafts path=.github/workflows/mirror.yml
   say
   say "Mirror"
-  if [ "$HAS_MIRROR" = 0 ] || { [ "$ADMIN" = true ] && [ -z "$(saved MIRROR_TOKEN)" ]; }; then
+  if [ "$HAS_MIRROR" = 0 ] ||
+    { [ "$ADMIN" = true ] && [ -z "$(saved MIRROR_TOKEN)" ]; }; then
     note "not set up" "To set it up: gh bot-flow mirror $REPO"
     return 0
   fi
   if [ "$HAS_CHECK" = 0 ]; then
-    bad "check.yml is missing, and the mirror needs it" "Run: gh bot-flow mirror $REPO"
+    bad "check.yml is missing, and the mirror needs it" \
+      "Run: gh bot-flow mirror $REPO"
   elif callable_check; then
     good "the workflow files are in place"
   else
     bad "check.yml cannot be called by the mirror" \
       "It needs the trigger workflow_call, with the inputs tree and tag."
   fi
-  GOT=$(gh api "repos/$REPO/contents/.github/workflows/mirror.yml?ref=$DEFAULT" \
-    -H 'Accept: application/vnd.github.raw') || die "could not read mirror.yml of $REPO."
-  if ! grep -Eq '^ +pull-requests: read' <<<"$GOT" || ! grep -Eq '^ +repo-token:' <<<"$GOT"; then
-    note "a release cannot mark contributions as merged: mirror.yml is from before 0.22.0" \
+  GOT=$(gh api "repos/$REPO/contents/$path?ref=$DEFAULT" \
+    -H 'Accept: application/vnd.github.raw') ||
+    die "could not read mirror.yml of $REPO."
+  if ! grep -Eq '^ +pull-requests: read' <<<"$GOT" ||
+    ! grep -Eq '^ +repo-token:' <<<"$GOT"; then
+    note "a release cannot mark contributions as merged:\
+ mirror.yml is from before 0.22.0" \
       "Replace it with https://github.com/$SOURCE/blob/main/templates/workflows/mirror.yml"
   fi
   if [ "$ADMIN" = true ]; then
@@ -1140,31 +1533,45 @@ check_mirror() {
   elif [ -z "$VISIBILITY" ]; then
     bad "$PUBLIC does not exist" "Run: gh bot-flow mirror $REPO --new-token"
   elif [ "$VISIBILITY" != public ]; then
-    bad "$PUBLIC is $VISIBILITY, not public" "Change it: https://github.com/$PUBLIC/settings"
+    bad "$PUBLIC is $VISIBILITY, not public" \
+      "Change it: https://github.com/$PUBLIC/settings"
   else
     good "$PUBLIC is public"
     if [ -n "$token" ] && [[ $token < $MADE ]]; then
       note "the token is older than $PUBLIC, and may not reach it" \
         "To replace it: gh bot-flow mirror $REPO --new-token"
     fi
-    look "repos/$PUBLIC/releases?per_page=100" '[.[] | select(.draft) | .tag_name] | join(" ")' || GOT=''
+    look "repos/$PUBLIC/releases?per_page=100" \
+      '[.[] | select(.draft) | .tag_name] | join(" ")' || GOT=''
     drafts=$GOT
-    [ -z "$drafts" ] || note "a draft waits for you: $drafts" "Publish it: https://github.com/$PUBLIC/releases"
+    [ -z "$drafts" ] || note "a draft waits for you: $drafts" \
+      "Publish it: https://github.com/$PUBLIC/releases"
   fi
 }
 
 # check changes nothing. It ends with 1 when there is a problem.
 check() {
   local files=() file
-  PROBLEMS=0 UNSEEN=0 SECRETS='' HAS_SYNC=0 HAS_PR=0 HAS_MIRROR=0 HAS_CHECK=0
+  PROBLEMS=0 UNSEEN=0 SECRETS='' HAS_SYNC=0 HAS_DELIVER=0 HAS_MIRROR=0
+  HAS_CHECK=0
   read_project check "bot-flow works only in an organization." "$@"
-  if has_file .github/workflows/sync-fork.yml; then HAS_SYNC=1; files+=(sync-fork.yml); fi
-  if has_file .github/workflows/upstream-pr.yml; then HAS_PR=1; fi
-  if has_file .github/workflows/mirror.yml; then HAS_MIRROR=1; files+=(mirror.yml); fi
+  if has_file .github/workflows/sync-fork.yml; then
+    HAS_SYNC=1
+    files+=(sync-fork.yml)
+  fi
+  if has_file .github/workflows/bot-flow-deliver.yml; then
+    HAS_DELIVER=1
+    files+=(bot-flow-deliver.yml)
+  fi
+  if has_file .github/workflows/mirror.yml; then
+    HAS_MIRROR=1
+    files+=(mirror.yml)
+  fi
   if has_file .github/workflows/check.yml; then HAS_CHECK=1; fi
   if [ "$ADMIN" = true ]; then
     SECRETS=$(gh api "repos/$REPO/actions/secrets?per_page=100" \
-      --jq '.secrets[] | .name + " " + .updated_at') || die "could not read the secrets of $REPO."
+      --jq '.secrets[] | .name + " " + .updated_at') ||
+      die "could not read the secrets of $REPO."
   fi
 
   say "$REPO, seen by $ME"
@@ -1172,7 +1579,8 @@ check() {
   check_mirror
   if [ ${#files[@]} -gt 0 ]; then check_version "${files[@]}"; fi
   say
-  [ "$UNSEEN" = 0 ] || say "Lines with ? could not be checked with this account."
+  [ "$UNSEEN" = 0 ] ||
+    say "Lines with ? could not be checked with this account."
   case $PROBLEMS in
     0) say "No problems found." ;;
     1) say "1 problem found."; exit 1 ;;
@@ -1180,18 +1588,33 @@ check() {
   esac
 }
 
-# pace_file: loads the commands ready and release. Only these two need the file.
-pace_file() {
-  [ -f "$HERE/commands/pace.sh" ] || die "the file commands/pace.sh is missing next to gh-bot-flow."
+# commands_file: loads deliver and release, with their helpers.
+# Only these commands need the files.
+commands_file() {
+  local name
+  for name in common deliver release; do
+    [ -f "$HERE/commands/$name.sh" ] ||
+      die "the file commands/$name.sh is missing next to gh-bot-flow."
+    # shellcheck source=/dev/null
+    . "$HERE/commands/$name.sh"
+  done
+}
+
+# back_file: loads the commands follow and clean.
+back_file() {
+  [ -f "$HERE/commands/back.sh" ] ||
+    die "the file commands/back.sh is missing next to gh-bot-flow."
   # shellcheck source=/dev/null
-  . "$HERE/commands/pace.sh"
+  . "$HERE/commands/back.sh"
 }
 
 case ${1:-} in
   check) shift; check "$@" ;;
   init) shift; init "$@" ;;
-  ready) shift; pace_file; ready "$@" ;;
-  release) shift; pace_file; release "$@" ;;
+  deliver) shift; commands_file; deliver "$@" ;;
+  follow) shift; back_file; follow_command "$@" ;;
+  clean) shift; back_file; clean_command "$@" ;;
+  release) shift; commands_file; release "$@" ;;
   import) shift; import "$@" ;;
   mirror) shift; mirror "$@" ;;
   '' | -h | --help | help) usage ;;

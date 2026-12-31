@@ -1,18 +1,15 @@
 #!/usr/bin/env bash
-# public-files.sh SHA DROPPED FILES: the public files of the commit SHA, as the mirror makes them.
+# public-files.sh SHA DROPPED FILES: the public files of the commit SHA.
 #
-# Run it in a repository. It writes to the file DROPPED the paths of that commit which the mirror
-# leaves out, each ended by a NUL. It writes the other files, with their modes, to the new folder FILES,
-# makes it a git work tree whose index lists all of them, with no commit, and prints the git tree of the
-# public files. A folder FILES that exists is refused. The index and the work tree of the repository
-# stay as they were.
+# Run it in a repository. It writes to DROPPED the paths that the mirror
+# leaves out, each ended by a NUL. It writes the other files to the new
+# folder FILES, as a git work tree whose index lists them, and prints
+# their git tree. A folder FILES that exists is refused.
 #
-# Left out, when present: AGENTS.md, CLAUDE.md and llms.txt at any depth, the files sync-fork.yml,
-# upstream-pr.yml, mirror.yml and prumo.yml in .github/workflows, .github/dependabot.yml,
-# .github/bot-flow.toml, and the folder .prumo/ at the top with everything under it.
+# Left out: AGENTS.md, CLAUDE.md and llms.txt at any depth, some files of
+# .github (see the case below), and the folder .prumo/ at the top.
 #
-# It runs with bash 3.2 and the tools of BSD, since the command release runs it on the machine of the
-# owner. The action mirror-tree runs it too.
+# It runs with bash 3.2 and BSD tools: gh bot-flow release runs it.
 set -euo pipefail
 unset CDPATH
 
@@ -50,7 +47,13 @@ while IFS= read -r -d '' path; do
     AGENTS.md|CLAUDE.md|llms.txt) ;;
     *)
       case "$path" in
-        .github/workflows/sync-fork.yml|.github/workflows/upstream-pr.yml|.github/workflows/mirror.yml|.github/workflows/prumo.yml|.github/dependabot.yml|.github/bot-flow.toml) ;;
+        .github/workflows/sync-fork.yml | \
+          .github/workflows/upstream-pr.yml | \
+          .github/workflows/mirror.yml | \
+          .github/workflows/prumo.yml | \
+          .github/workflows/bot-flow-deliver.yml | \
+          .github/dependabot.yml | \
+          .github/bot-flow.toml) ;;
         *) continue ;;
       esac
       ;;
@@ -60,7 +63,8 @@ done <"$list" >"$dropped"
 GIT_INDEX_FILE=$idx git update-index -z --force-remove --stdin <"$dropped"
 tree=$(GIT_INDEX_FILE=$idx git write-tree)
 
-# The files of that tree, in a git work tree whose index lists every one, ignored ones too.
+# The files of that tree, in a git work tree whose index lists every
+# one, ignored ones too.
 mkdir -p "$files"
 made=1
 GIT_INDEX_FILE=$idx git checkout-index -a -f --prefix="$files/"

@@ -1,4 +1,4 @@
-# bot-flow: copy to .github/dependabot.yml; the callers are not excluded, so their tags move.
+# bot-flow: copy to .github/dependabot.yml; callers are not excluded.
 version: 2
 updates:
   - package-ecosystem: github-actions

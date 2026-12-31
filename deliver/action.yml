@@ -1,0 +1,94 @@
+name: Deliver
+description: >-
+  Hands the checked head of a work branch of the fork to the project,
+  as a draft pull request.
+
+# Runs in the fork, after the checks of a push passed. It runs the
+# command `gh bot-flow deliver` of this repository, as the account of
+# the token: the owner of the fork. The command puts the commit on the
+# branch deliver/BRANCH of the fork and opens the pull request from
+# there as a draft, or moves the one that waits and makes it a draft
+# again. It asks no one for a review. With dry-run, it only asks the
+# command whether there is something to deliver, and gives the answer
+# in the output deliver. Every value comes in as an input.
+
+inputs:
+  token:
+    description: >-
+      Token of the fork owner that can write to the fork, workflow files
+      too, and open pull requests in the project.
+    required: true
+  repository:
+    description: The fork, as owner/name.
+    required: true
+  branch:
+    description: The pushed work branch.
+    required: true
+  commit:
+    description: >-
+      The checked commit. Only it is delivered, and only while it is the
+      head of the branch.
+    required: true
+  to:
+    description: >-
+      The branch that the pull request goes into. Empty means the main
+      branch of the project.
+    required: false
+    default: ''
+  dry-run:
+    description: >-
+      true only asks whether there is something to deliver, and changes
+      nothing.
+    required: false
+    default: 'false'
+  event:
+    description: >-
+      The event of the run, push or workflow_dispatch. The head that the
+      return wrote stops only a push.
+    required: false
+    default: ''
+
+outputs:
+  deliver:
+    description: >-
+      With dry-run, true when there is something to deliver, false when
+      there is not.
+    value: ${{ steps.deliver.outputs.deliver }}
+
+runs:
+  using: composite
+  steps:
+    - name: Deliver the checked commit
+      id: deliver
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPOSITORY: ${{ inputs.repository }}
+        BRANCH: ${{ inputs.branch }}
+        COMMIT: ${{ inputs.commit }}
+        TO: ${{ inputs.to }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        EVENT: ${{ inputs.event }}
+      run: |
+        set -euo pipefail
+        if [ -z "$GH_TOKEN" ]; then
+          echo "::error::The token is empty." \
+            "The fork needs the secret UPSTREAM_PR_TOKEN."
+          exit 1
+        fi
+        args=(deliver "$BRANCH" --commit "$COMMIT" -R "$REPOSITORY")
+        [ -z "$TO" ] || args+=(--to "$TO")
+        [ -z "$EVENT" ] || args+=(--event "$EVENT")
+        if [ "$DRY_RUN" != true ]; then
+          bash "$GITHUB_ACTION_PATH/../gh-bot-flow" "${args[@]}"
+          exit 0
+        fi
+        # The exit says it: 0 something to deliver, 10 nothing; else error.
+        rc=0
+        bash "$GITHUB_ACTION_PATH/../gh-bot-flow" "${args[@]}" --dry-run \
+          || rc=$?
+        case $rc in
+          0) echo "deliver=true" >>"$GITHUB_OUTPUT" ;;
+          10) echo "deliver=false" >>"$GITHUB_OUTPUT" ;;
+          *) exit "$rc" ;;
+        esac

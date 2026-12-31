@@ -1,4 +1,0 @@
-# The limits of the flow. A project changes them in its own .github/bot-flow.toml, on its main branch.
-minutes_for_checks = 20
-needs_checks = true
-seconds_for_late_checks = 60
